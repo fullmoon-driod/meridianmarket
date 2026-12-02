@@ -35,6 +35,18 @@ console.log(
 // ============================================================================
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'klaus@meridianmarket.net').trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Wizzy01@';
+const ADMIN_NAME = (process.env.ADMIN_NAME || 'Klaus Admin').trim() || 'Klaus Admin';
+// The scoreboard's month starts / resets at midnight of the 1st in this time zone (any IANA name, e.g. 'UTC', 'Europe/London')
+const SCOREBOARD_TZ = (() => {
+  const tz = process.env.SCOREBOARD_TIMEZONE || 'Europe/Istanbul';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch (e) {
+    console.warn(`[config] unknown SCOREBOARD_TIMEZONE "${tz}", using UTC`);
+    return 'UTC';
+  }
+})();
 const DEFAULT_RESET_PASSWORD = process.env.DEFAULT_RESET_PASSWORD || 'A123456';
 const ALLOW_SELF_SERVICE_RESET = String(process.env.ALLOW_SELF_SERVICE_RESET).toLowerCase() === 'true';
 const REQUIRE_CLIENT_TOKEN = String(process.env.REQUIRE_CLIENT_TOKEN).toLowerCase() === 'true';
@@ -286,6 +298,7 @@ async function initDatabase() {
     await dbRun(`UPDATE transactions SET type = 'DEPOSIT' WHERE type IS NULL OR type NOT IN ('DEPOSIT','WITHDRAWAL')`);
   }
   await addColumn('transactions', 'status', 'TEXT');
+  await addColumn('transactions', 'credit_agent_id', 'INTEGER'); // the agent who owned the client when the money moved (scoreboard)
   if (!txHadStatus) await dbRun(`UPDATE transactions SET status = 'APPROVED' WHERE status IS NULL`);
   // rows whose kind (deposit / withdrawal) is unknown are kept as history only: they must never be approvable (wrong credit)
   if (!typeHad) await dbRun(`UPDATE transactions SET status = 'APPROVED' WHERE status IS NULL OR status = 'PENDING'`);
@@ -403,6 +416,8 @@ async function initDatabase() {
     await dbRun(`INSERT OR REPLACE INTO meta (key, value) VALUES ('default_agent_seeded', '1')`);
   }
 
+  await ensureAdminAgent().catch((e) => console.error('[db] could not prepare the admin agent entry (continuing):', e));
+
   await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
   await dbRun(`DELETE FROM sessions WHERE expires_at < ?`, [Date.now()]);
   await loadAccountState().catch((e) => console.error('[db] could not load account state (continuing):', e));
@@ -419,7 +434,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r5-tx-type-column', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r6-scoreboard-masking', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -432,6 +447,22 @@ app.use('/api', (req, res, next) => {
 // ============================================================================
 // IN-MEMORY ACCOUNT STATE (kept in step with the DB; used for live equity)
 // ============================================================================
+// The administrator also appears in the agent list (role 'ADMIN') so clients can be assigned to them and the scoreboard
+// can rank them. That row can never log in as an agent: the real admin login is checked against ADMIN_EMAIL/ADMIN_PASSWORD.
+let adminAgentId = null;
+async function ensureAdminAgent() {
+  const row = await dbGet(`SELECT id, name, email FROM crm_agents WHERE UPPER(COALESCE(role,'')) = 'ADMIN' ORDER BY id LIMIT 1`);
+  if (row) {
+    adminAgentId = row.id;
+    if (row.name !== ADMIN_NAME) await dbRun(`UPDATE crm_agents SET name = ? WHERE id = ?`, [ADMIN_NAME, row.id]).catch(() => {});
+    if (String(row.email || '').toLowerCase() !== ADMIN_EMAIL) await dbRun(`UPDATE crm_agents SET email = ? WHERE id = ?`, [ADMIN_EMAIL, row.id]).catch(() => {});
+    return;
+  }
+  const clash = await dbGet(`SELECT id FROM crm_agents WHERE LOWER(email) = ?`, [ADMIN_EMAIL]);
+  const email = clash ? `admin-${crypto.randomBytes(4).toString('hex')}@crm.invalid` : ADMIN_EMAIL;
+  const r = await dbRun(`INSERT INTO crm_agents (name, email, password, role) VALUES (?, ?, ?, 'ADMIN')`, [ADMIN_NAME, email, `!${crypto.randomBytes(24).toString('hex')}`]);
+  adminAgentId = r.lastID;
+}
 const accountCache = new Map(); // clientId -> { balance, bonus, agentId }
 let openPositions = []; // every OPEN position of every client (mirrors the `positions` table)
 
@@ -1515,8 +1546,8 @@ app.post(
     const cleanPassword = String(password).trim();
     const clientIp = clientIpOf(req);
     const agent =
-      (await dbGet(`SELECT id FROM crm_agents WHERE LOWER(name) LIKE '%daniel%' ORDER BY id ASC LIMIT 1`)) ||
-      (await dbGet(`SELECT id FROM crm_agents ORDER BY id ASC LIMIT 1`));
+      (await dbGet(`SELECT id FROM crm_agents WHERE LOWER(name) LIKE '%daniel%' AND UPPER(COALESCE(role,'')) <> 'ADMIN' ORDER BY id ASC LIMIT 1`)) ||
+      (await dbGet(`SELECT id FROM crm_agents WHERE UPPER(COALESCE(role,'')) <> 'ADMIN' ORDER BY id ASC LIMIT 1`));
     let result;
     try {
       result = await dbRun(`INSERT INTO clients (full_name, email, phone, password, balance, ip_address, agent_id) VALUES (?, ?, ?, ?, 0, ?, ?)`, [
@@ -1625,11 +1656,11 @@ const handleStaffLogin = wrap(async (req, res) => {
   if (rateLimited(`staff:${clientIpOf(req)}:${cleanEmail}`, 10, 15 * 60 * 1000)) throw new HttpError(429, 'Too many attempts. Please wait a few minutes and try again.');
 
   if (cleanEmail === ADMIN_EMAIL && safeEqual(String(password), ADMIN_PASSWORD)) {
-    const token = await createSession('ADMIN', 0, 'Klaus Admin', ADMIN_EMAIL);
-    return res.json({ success: true, token, role: 'ADMIN', agent: { id: 0, name: 'Klaus Admin', email: ADMIN_EMAIL, role: 'ADMIN' } });
+    const token = await createSession('ADMIN', 0, ADMIN_NAME, ADMIN_EMAIL);
+    return res.json({ success: true, token, role: 'ADMIN', agent: { id: 0, name: ADMIN_NAME, email: ADMIN_EMAIL, role: 'ADMIN' } });
   }
   const agent = await dbGet(`SELECT * FROM crm_agents WHERE LOWER(email) = ?`, [cleanEmail]);
-  if (!agent || !(await verifyPassword(cleanPassword, agent.password))) throw new HttpError(401, 'Invalid agent credentials.');
+  if (!agent || String(agent.role || '').toUpperCase() === 'ADMIN' || !(await verifyPassword(cleanPassword, agent.password))) throw new HttpError(401, 'Invalid agent credentials.');
   if (!isHashed(agent.password)) await dbRun(`UPDATE crm_agents SET password = ? WHERE id = ?`, [await hashPassword(cleanPassword), agent.id]);
   const token = await createSession('AGENT', agent.id, agent.name, agent.email);
   res.json({ success: true, token, role: 'AGENT', agent: { id: agent.id, name: agent.name, email: agent.email, role: 'AGENT' } });
@@ -1881,6 +1912,21 @@ app.get('/api/client/transactions/:clientId', clientAuth(), handleMyTransactions
 // ============================================================================
 // CRM / ADMIN ENDPOINTS  (every one requires a staff session; agents are scoped to their own clients)
 // ============================================================================
+// ---- Contact privacy: only administrators see client e-mail / phone / IP. Agents get asterisks (enforced here, not in the browser).
+const MASK = '********';
+const canSeeContacts = (auth) => !!auth && auth.kind === 'ADMIN';
+const contactOf = (auth, value) => (canSeeContacts(auth) ? value : MASK);
+const CONTACT_KEY = /^(e-?mail|normalizedEmail|phone(_?number)?|ip|ip_?address|clientIp)$/i;
+const maskContactDetails = (value) => {
+  if (Array.isArray(value)) return value.map(maskContactDetails);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, CONTACT_KEY.test(k) ? MASK : maskContactDetails(v)]));
+  return value;
+};
+// Staff-visible agent list. The admin entry is included (clients can be assigned to it); its e-mail is hidden from agents.
+const listAgents = async (auth) => {
+  const rows = await dbAll(`SELECT id, name, email, COALESCE(role, 'AGENT') AS role FROM crm_agents ORDER BY id`);
+  return rows.map((a) => (String(a.role).toUpperCase() === 'ADMIN' ? { ...a, role: 'ADMIN', email: canSeeContacts(auth) ? a.email : '' } : a));
+};
 const agentScopeSql = (auth, alias = 'c') => (auth.kind === 'AGENT' ? { where: `WHERE ${alias}.agent_id = ?`, params: [auth.id] } : { where: '', params: [] });
 
 app.get(
@@ -1908,9 +1954,10 @@ app.get(
       return {
         id: c.id,
         full_name: c.full_name,
-        email: c.email,
-        phone: c.phone,
-        ip_address: c.ip_address,
+        email: contactOf(req.auth, c.email),
+        phone: contactOf(req.auth, c.phone),
+        ip_address: contactOf(req.auth, c.ip_address),
+        contact_masked: !canSeeContacts(req.auth),
         created_at: c.created_at,
         agent_id: c.agent_id,
         agent_name: c.agent_name,
@@ -1941,7 +1988,7 @@ app.get(
        FROM clients c LEFT JOIN crm_agents a ON c.agent_id = a.id ${scope.where} ORDER BY c.id DESC`,
       scope.params,
     );
-    const accounts = rows.map((r) => ({ ...summarize(r.id, r.balance, r.bonus), name: r.full_name, email: r.email, agentId: r.agent_id, agentName: r.agent_name }));
+    const accounts = rows.map((r) => ({ ...summarize(r.id, r.balance, r.bonus), name: r.full_name, email: contactOf(req.auth, r.email), agentId: r.agent_id, agentName: r.agent_name }));
     const totals = accounts.reduce(
       (t, a) => ({
         balance: round2(t.balance + a.balance),
@@ -1961,7 +2008,118 @@ app.get(
   '/api/crm/agents',
   staffAuth(),
   wrap(async (req, res) => {
-    res.json({ agents: await dbAll(`SELECT id, name, email, role FROM crm_agents ORDER BY id`) });
+    res.json({ agents: await listAgents(req.auth) });
+  }),
+);
+
+// ---- Agent Scoreboard (monthly) ------------------------------------------------------------------
+// Deposits / withdrawals that were APPROVED during the month, credited to the agent who owned the client at that moment
+// (credit_agent_id; older rows fall back to the client's current agent). The administrator is an agent here too.
+// Nothing is stored or reset: every month is simply a different date window over the same records, so the board
+// "resets" itself at midnight (SCOREBOARD_TIMEZONE) on the 1st and previous months stay viewable.
+const tzParts = (ms) => {
+  const o = {};
+  new Intl.DateTimeFormat('en-US', { timeZone: SCOREBOARD_TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
+    .formatToParts(new Date(ms))
+    .forEach((p) => {
+      o[p.type] = p.value;
+    });
+  return { y: +o.year, m: +o.month, d: +o.day, h: +o.hour, mi: +o.minute, s: +o.second };
+};
+const tzOffsetMs = (ms) => {
+  const p = tzParts(ms);
+  return Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s) - Math.floor(ms / 1000) * 1000;
+};
+const zonedMonthStartMs = (y, m) => {
+  const guess = Date.UTC(y, m - 1, 1);
+  let ms = guess - tzOffsetMs(guess);
+  ms = guess - tzOffsetMs(ms); // second pass settles months that contain a daylight-saving change
+  return ms;
+};
+const monthKey = (y, m) => `${y}-${String(m).padStart(2, '0')}`;
+function scoreboardWindow(param) {
+  const now = tzParts(Date.now());
+  let y = now.y;
+  let m = now.m;
+  const match = /^(\d{4})-(\d{2})$/.exec(String(param || ''));
+  if (match && +match[2] >= 1 && +match[2] <= 12) {
+    y = +match[1];
+    m = +match[2];
+  }
+  if (y > now.y || (y === now.y && m > now.m)) {
+    y = now.y;
+    m = now.m; // never a future month
+  }
+  const ny = m === 12 ? y + 1 : y;
+  const nm = m === 12 ? 1 : m + 1;
+  const months = [];
+  for (let i = 0, yy = now.y, mm = now.m; i < 12; i++) {
+    months.push(monthKey(yy, mm));
+    mm -= 1;
+    if (mm === 0) {
+      mm = 12;
+      yy -= 1;
+    }
+  }
+  return {
+    key: monthKey(y, m),
+    label: new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(y, m - 1, 15))),
+    start: zonedMonthStartMs(y, m),
+    end: zonedMonthStartMs(ny, nm),
+    isCurrent: y === now.y && m === now.m,
+    months,
+  };
+}
+const sqlStamp = (ms) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+
+app.get(
+  '/api/admin/agent-scoreboard',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const win = scoreboardWindow(req.query.month);
+    const agents = await dbAll(`SELECT id, name, COALESCE(role, 'AGENT') AS role FROM crm_agents ORDER BY id`);
+    const moved = await dbAll(
+      `SELECT COALESCE(t.credit_agent_id, c.agent_id, 0) AS aid,
+              SUM(CASE WHEN t.type IN ('DEPOSIT','CREDIT') THEN t.amount ELSE 0 END) AS deposits,
+              SUM(CASE WHEN t.type IN ('WITHDRAWAL','DEBIT') THEN t.amount ELSE 0 END) AS withdrawals,
+              COUNT(*) AS n
+         FROM transactions t JOIN clients c ON c.id = t.client_id
+        WHERE t.status = 'APPROVED' AND t.type IN ('DEPOSIT','WITHDRAWAL','CREDIT','DEBIT')
+          AND datetime(COALESCE(t.processed_at, t.created_at)) >= ? AND datetime(COALESCE(t.processed_at, t.created_at)) < ?
+        GROUP BY aid`,
+      [sqlStamp(win.start), sqlStamp(win.end)],
+    );
+    const owned = new Map((await dbAll(`SELECT agent_id, COUNT(*) AS n FROM clients WHERE agent_id IS NOT NULL GROUP BY agent_id`)).map((r) => [r.agent_id, r.n]));
+    const byAgent = new Map(moved.map((r) => [r.aid, r]));
+    const known = new Set(agents.map((a) => a.id));
+    const line = (r) => {
+      const deposits = round2(r ? r.deposits : 0);
+      const withdrawals = round2(r ? r.withdrawals : 0);
+      return { deposits, withdrawals, net: round2(deposits - withdrawals), transactions: r ? r.n : 0 };
+    };
+    const viewerId = req.auth.kind === 'ADMIN' ? adminAgentId : req.auth.id;
+    const rows = agents
+      .map((a) => ({ id: a.id, name: a.name, role: String(a.role).toUpperCase() === 'ADMIN' ? 'ADMIN' : 'AGENT', clients: owned.get(a.id) || 0, ...line(byAgent.get(a.id)), isYou: a.id === viewerId }))
+      .sort((x, y) => y.net - x.net || y.deposits - x.deposits || x.name.localeCompare(y.name))
+      .map((r, i) => ({ rank: i + 1, ...r }));
+    // money from clients that had no agent (or whose agent has since been removed)
+    const loose = moved.filter((r) => !known.has(r.aid));
+    const unattributed = line(loose.length ? loose.reduce((t, r) => ({ deposits: t.deposits + r.deposits, withdrawals: t.withdrawals + r.withdrawals, n: t.n + r.n }), { deposits: 0, withdrawals: 0, n: 0 }) : null);
+    const totals = line(moved.length ? moved.reduce((t, r) => ({ deposits: t.deposits + r.deposits, withdrawals: t.withdrawals + r.withdrawals, n: t.n + r.n }), { deposits: 0, withdrawals: 0, n: 0 }) : null);
+    res.json({
+      success: true,
+      month: win.key,
+      label: win.label,
+      isCurrent: win.isCurrent,
+      timezone: SCOREBOARD_TZ,
+      startsAt: new Date(win.start).toISOString(),
+      resetsAt: new Date(win.end).toISOString(),
+      months: win.months,
+      agents: rows,
+      unattributed,
+      totals,
+      serverTime: Date.now(),
+    });
   }),
 );
 
@@ -2016,7 +2174,7 @@ app.post(
       if (String(e.message).includes('UNIQUE constraint failed')) throw new HttpError(400, 'Agent email already exists.');
       throw new HttpError(500, 'Failed to create agent.');
     }
-    const agents = await dbAll(`SELECT id, name, email, role FROM crm_agents ORDER BY id`);
+    const agents = await listAgents(req.auth);
     res.json({ success: true, agent: { id: r.lastID, name: String(name).trim(), email: cleanEmail, role: 'AGENT' }, agents });
   }),
 );
@@ -2137,8 +2295,9 @@ app.post(
 );
 
 async function deleteAgentCascade(agentId, actor) {
-  const agent = await dbGet(`SELECT id FROM crm_agents WHERE id = ?`, [agentId]);
+  const agent = await dbGet(`SELECT id, role FROM crm_agents WHERE id = ?`, [agentId]);
   if (!agent) throw new HttpError(404, 'Agent not found.');
+  if (String(agent.role || '').toUpperCase() === 'ADMIN') throw new HttpError(400, 'The administrator entry cannot be deleted.');
   const n = (await dbGet(`SELECT COUNT(*) AS n FROM clients WHERE agent_id = ?`, [agentId])).n;
   await dbRun(`UPDATE clients SET agent_id = NULL WHERE agent_id = ?`, [agentId]); // clients are kept, just unassigned
   await dbRun(`DELETE FROM sessions WHERE kind = 'AGENT' AND subject_id = ?`, [agentId]);
@@ -2159,7 +2318,7 @@ app.delete(
     const id = parseInt(req.params.agentId, 10);
     if (!Number.isInteger(id)) throw new HttpError(400, 'Invalid agent ID.');
     const unassigned = await deleteAgentCascade(id, req.auth.name);
-    res.json({ success: true, unassignedClients: unassigned, agents: await dbAll(`SELECT id, name, email, role FROM crm_agents ORDER BY id`) });
+    res.json({ success: true, unassignedClients: unassigned, agents: await listAgents(req.auth) });
   }),
 );
 app.post(
@@ -2169,7 +2328,7 @@ app.post(
     const id = parseInt(req.body && req.body.agentId, 10);
     if (!Number.isInteger(id)) throw new HttpError(400, 'Invalid agent ID.');
     const unassigned = await deleteAgentCascade(id, req.auth.name);
-    res.json({ success: true, unassignedClients: unassigned, agents: await dbAll(`SELECT id, name, email, role FROM crm_agents ORDER BY id`) });
+    res.json({ success: true, unassignedClients: unassigned, agents: await listAgents(req.auth) });
   }),
 );
 
@@ -2198,7 +2357,7 @@ app.get(
        ${scope.where} ${scope.where ? 'AND' : 'WHERE'} r.status = 'PENDING' ORDER BY r.id DESC`,
       scope.params,
     );
-    res.json({ success: true, requests: rows });
+    res.json({ success: true, requests: rows.map((r) => ({ ...r, email: contactOf(req.auth, r.email) })) });
   }),
 );
 
@@ -2248,11 +2407,12 @@ async function processTransaction(transactionId, decision, note, actor) {
       }
       await tx.run(`UPDATE clients SET balance = ? WHERE id = ?`, [balance, client.id]);
     }
-    const upd = await tx.run(`UPDATE transactions SET status = ?, note = ?, processed_by = ?, processed_at = ? WHERE id = ? AND status = 'PENDING'`, [
+    const upd = await tx.run(`UPDATE transactions SET status = ?, note = ?, processed_by = ?, processed_at = ?, credit_agent_id = (SELECT COALESCE(agent_id, 0) FROM clients WHERE id = ?) WHERE id = ? AND status = 'PENDING'`, [
       decision,
       cleanText(note, 300) || null,
       actor,
       new Date().toISOString(),
+      row.client_id,
       transactionId,
     ]);
     if (upd.changes !== 1) throw new HttpError(409, 'This request was already processed.'); // lost a race with another admin: roll everything back
@@ -2268,6 +2428,7 @@ async function processTransaction(transactionId, decision, note, actor) {
     emitToClient(t.client_id, { type: 'TRANSACTION_UPDATE', clientId: t.client_id, transaction: pub, balance: newBalance, serverTime: Date.now() });
     emitToAdmins({ type: 'TRANSACTION_PROCESSED', transaction: pub, ...(await pendingRequestStats()), serverTime: Date.now() });
     logClientActivity(t.client_id, `${t.type}_${decision}`, { transactionId, amount: t.amount, by: actor });
+    if (decision === 'APPROVED') emitToStaff({ type: 'SCOREBOARD_CHANGED', serverTime: Date.now() });
   } catch (e) {
     console.error('[transactions] post-commit notification failed:', e.message);
   }
@@ -2310,7 +2471,8 @@ const handleBalanceAdjustment = wrap(async (req, res) => {
     if (applied <= 0) throw new HttpError(400, 'This client has no balance to deduct.');
     const delta = kind === 'DEBIT' ? -applied : applied;
     await dbRun(`UPDATE clients SET balance = MAX(0, ROUND(COALESCE(balance,0) + ?, 2)) WHERE id = ?`, [delta, clientId]);
-    await dbRun(`INSERT INTO transactions (client_id, type, amount, status, method) VALUES (?, ?, ?, 'APPROVED', 'ADMIN_ADJUSTMENT')`, [clientId, kind, applied]);
+    await dbRun(`INSERT INTO transactions (client_id, type, amount, status, method, credit_agent_id) VALUES (?, ?, ?, 'APPROVED', 'ADMIN_ADJUSTMENT', (SELECT COALESCE(agent_id, 0) FROM clients WHERE id = ?))`, [clientId, kind, applied, clientId]);
+    emitToStaff({ type: 'SCOREBOARD_CHANGED', serverTime: Date.now() });
     logClientActivity(clientId, 'ADMIN_BALANCE_ADJUSTMENT', { amount: delta, type: rawType, by: req.auth.name });
   }
   const row = await refreshAccount(clientId); // pushes BALANCE_UPDATE to the client and to staff instantly
@@ -2429,7 +2591,7 @@ app.get(
         } catch (e) {
           /* keep {} */
         }
-        return { ...r, details };
+        return { ...r, details: canSeeContacts(req.auth) ? details : maskContactDetails(details) };
       }),
     });
   }),

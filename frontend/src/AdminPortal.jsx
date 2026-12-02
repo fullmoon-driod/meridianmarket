@@ -42,7 +42,8 @@ import {
   Receipt,
   Volume2,
   VolumeX,
-  Inbox
+  Inbox,
+  Trophy
 } from 'lucide-react';
 
 /* =====================================================================
@@ -54,6 +55,7 @@ import {
 const API = {
   clients: '/api/admin/clients-detailed',
   agents: '/api/crm/agents',
+  scoreboard: '/api/admin/agent-scoreboard',
   agentLogin: '/api/admin/agent-login',
   logout: '/api/auth/logout',
   assignAgent: '/api/admin/assign-agent',
@@ -416,6 +418,7 @@ function EmptyState({ icon: Icon = Info, title, text }) {
 // Click-to-call (VoIP) + WhatsApp shortcuts, used next to every client phone number.
 function PhoneActions({ phone, onCall, onWhatsApp }) {
   const ok = validPhone(phone);
+  const hidden = /^\*+$/.test(String(phone || '')); // agents get asterisks from the server
   return (
     <span className="inline-flex gap-1.5" onClick={(e) => e.stopPropagation()}>
       <button
@@ -423,7 +426,7 @@ function PhoneActions({ phone, onCall, onWhatsApp }) {
         className="mx-icon-btn call"
         disabled={!ok}
         onClick={onCall}
-        title={ok ? 'Call with Fonitel dialer' : 'No valid phone number'}
+        title={ok ? 'Call with Fonitel dialer' : hidden ? 'Contact details are restricted to administrators' : 'No valid phone number'}
         aria-label="Call client with dialer"
       >
         <Phone className="w-3.5 h-3.5" />
@@ -433,7 +436,7 @@ function PhoneActions({ phone, onCall, onWhatsApp }) {
         className="mx-icon-btn wa"
         disabled={!ok}
         onClick={onWhatsApp}
-        title={ok ? 'Open WhatsApp chat' : 'No valid phone number'}
+        title={ok ? 'Open WhatsApp chat' : hidden ? 'Contact details are restricted to administrators' : 'No valid phone number'}
         aria-label="Open WhatsApp chat"
       >
         <MessageCircle className="w-3.5 h-3.5" />
@@ -1068,6 +1071,9 @@ export default function AdminPortal() {
   // ---- Deposit / withdrawal requests (admin) ----
   const [txData, setTxData] = useState({ pending: [], history: [] });
   const [txView, setTxView] = useState('PENDING'); // PENDING | HISTORY
+  const [scoreboard, setScoreboard] = useState(null);
+  const [sbMonth, setSbMonth] = useState(''); // '' = the current month
+  const [sbError, setSbError] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState('ALL'); // ALL | DEPOSIT | WITHDRAWAL
   const [txSearch, setTxSearch] = useState('');
   const [txReview, setTxReview] = useState(null); // { tx, decision } awaiting confirmation
@@ -1252,6 +1258,36 @@ export default function AdminPortal() {
   const fetchTransactionsRef = useRef(null);
   fetchTransactionsRef.current = fetchTransactions;
 
+  // Agent Scoreboard (monthly). Everything is computed by the server; this only displays it.
+  const sbMonthRef = useRef('');
+  sbMonthRef.current = sbMonth;
+  const activeTabRef = useRef('dashboard');
+  activeTabRef.current = activeCrmTab;
+  const fetchScoreboard = useCallback(async () => {
+    try {
+      const month = sbMonthRef.current;
+      const res = await apiFetch(`${API.scoreboard}${month ? `?month=${encodeURIComponent(month)}` : ''}`);
+      const d = await readJson(res);
+      if (!res.ok || !Array.isArray(d.agents)) {
+        if (res.status !== 401) setSbError(d.error || `Server returned ${res.status}`);
+        return;
+      }
+      if (month !== sbMonthRef.current) return; // the month was changed while this was loading
+      setSbError('');
+      setScoreboard(d);
+    } catch {
+      setSbError('Cannot reach the server.');
+    }
+  }, []);
+  const fetchScoreboardRef = useRef(null);
+  fetchScoreboardRef.current = fetchScoreboard;
+  useEffect(() => {
+    if (!currentUser || activeCrmTab !== 'scoreboard') return undefined;
+    fetchScoreboard();
+    const timer = setInterval(fetchScoreboard, 30000); // also refreshed instantly by live events
+    return () => clearInterval(timer);
+  }, [currentUser, activeCrmTab, sbMonth, fetchScoreboard]);
+
   // Safety-net polling. Live updates arrive over the WebSocket below; this guarantees convergence
   // even if the socket is blocked by a proxy.
   useEffect(() => {
@@ -1394,8 +1430,12 @@ export default function AdminPortal() {
         case 'TRANSACTIONS_CHANGED':
           if (currentUser.role === 'ADMIN') fetchTransactionsRef.current && fetchTransactionsRef.current();
           break;
+        case 'SCOREBOARD_CHANGED':
+          if (activeTabRef.current === 'scoreboard') fetchScoreboardRef.current && fetchScoreboardRef.current();
+          break;
         case 'CLIENT_EVENT':
           scheduleRefetch();
+          if (activeTabRef.current === 'scoreboard') fetchScoreboardRef.current && fetchScoreboardRef.current();
           if (m.event === 'AGENT_DELETED') fetchBackendAgents();
           if (m.event === 'DOCUMENT_UPLOADED' && known(m.clientId)) toast('A client just uploaded verification documents — see the KYC Center.', 'warn');
           if (m.event === 'PASSWORD_RESET_REQUESTED' && known(m.clientId)) toast('A client has requested a password reset.', 'warn');
@@ -2269,6 +2309,8 @@ export default function AdminPortal() {
     }),
     { balance: 0, equity: 0, floating: 0, open: 0, withPositions: 0 }
   );
+  // the administrator is in `agents` too (clients can be assigned to them) but is not a deletable team member
+  const teamAgents = agents.filter((a) => String(a.role || '').toUpperCase() !== 'ADMIN');
   const navGroups = [
     {
       label: 'Workspace',
@@ -2276,6 +2318,7 @@ export default function AdminPortal() {
         { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
         { id: 'clients', label: 'Clients', icon: Users, count: scopedClients.length },
         { id: 'portfolios', label: 'Portfolios', icon: Briefcase, count: portfolioRows.filter((r) => r.openCount > 0).length },
+        { id: 'scoreboard', label: 'Scoreboard', icon: Trophy },
         { id: 'kyc', label: 'KYC Center', icon: ShieldCheck, count: kycCounts.PENDING, warn: true },
         { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
         { id: 'dialer', label: 'Dialer', icon: PhoneCall }
@@ -2287,7 +2330,7 @@ export default function AdminPortal() {
             label: 'Administration',
             items: [
               { id: 'transactions', label: 'Transactions', icon: Receipt, count: txStats.count, warn: true },
-              { id: 'agents', label: 'Manage Agents', icon: UserCheck, count: agents.length },
+              { id: 'agents', label: 'Manage Agents', icon: UserCheck, count: teamAgents.length },
               { id: 'financial_ops', label: 'Financial Adjustments', icon: Wallet }
             ]
           }
@@ -2298,6 +2341,7 @@ export default function AdminPortal() {
     dashboard: 'Dashboard',
     clients: 'Clients',
     portfolios: 'Portfolios',
+    scoreboard: 'Agent Scoreboard',
     kyc: 'KYC Center',
     whatsapp: 'WhatsApp',
     dialer: 'Dialer',
@@ -2675,7 +2719,7 @@ export default function AdminPortal() {
           {/* CLIENTS TAB */}
           {activeCrmTab === 'clients' && (
             <div className="space-y-4 mx-in-up">
-              <PageHeader title="Clients" subtitle={`Displaying ${visibleClients.length} real accounts`} />
+              <PageHeader title="Clients" subtitle={`Displaying ${visibleClients.length} real accounts${isAdmin ? '' : ' · e-mail, phone and IP are visible to administrators only'}`} />
               <div className="mx-card p-4 flex flex-col lg:flex-row lg:items-center gap-3">
                 <div className="relative lg:w-80">
                   <Search className="w-4 h-4 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -2801,7 +2845,7 @@ export default function AdminPortal() {
                                 >
                                   <option value="Unassigned">Unassigned</option>
                                   {agents.map((ag) => (
-                                    <option key={ag.id} value={ag.name}>{ag.name}</option>
+                                    <option key={ag.id} value={ag.name}>{ag.name}{String(ag.role || '').toUpperCase() === 'ADMIN' ? ' (Admin)' : ''}</option>
                                   ))}
                                 </select>
                               ) : (
@@ -3166,6 +3210,138 @@ export default function AdminPortal() {
 
           {/* AGENTS MANAGEMENT TAB */}
           {/* TRANSACTIONS TAB: deposit / withdrawal approval workflow */}
+          {activeCrmTab === 'scoreboard' && (() => {
+            const sb = scoreboard;
+            const monthName = (key) => {
+              const [yy, mm] = String(key).split('-').map(Number);
+              return new Date(Date.UTC(yy, (mm || 1) - 1, 15)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+            };
+            const signed = (n) => `${n >= 0 ? '+' : '-'}${fmtUSD(Math.abs(n))}`;
+            const msLeft = sb ? new Date(sb.resetsAt).getTime() - Date.now() : 0;
+            const daysLeft = Math.max(0, Math.ceil(msLeft / 86400000));
+            const topNet = sb ? Math.max(1, ...sb.agents.map((a) => a.net)) : 1;
+            return (
+              <div className="space-y-6 mx-in-up">
+                <PageHeader title="Agent Scoreboard" subtitle="Approved deposits and withdrawals on each agent's assigned clients. The administrator is ranked as an agent too. Resets every month.">
+                  <div className="flex items-center gap-2">
+                    <select
+                      className="mx-field !py-2 !w-auto"
+                      value={sbMonth || (sb ? sb.months[0] : '')}
+                      onChange={(e) => setSbMonth(sb && e.target.value === sb.months[0] ? '' : e.target.value)}
+                      aria-label="Scoreboard month"
+                      disabled={!sb}
+                    >
+                      {(sb ? sb.months : []).map((k, i) => (
+                        <option key={k} value={k}>{monthName(k)}{i === 0 ? ' (current)' : ''}</option>
+                      ))}
+                    </select>
+                    <button type="button" className="mx-btn" onClick={fetchScoreboard}>
+                      <RefreshCw className="w-4 h-4" /> Refresh
+                    </button>
+                  </div>
+                </PageHeader>
+
+                {sbError && (
+                  <div className="mx-card p-4 text-sm text-[var(--bad)] flex items-center gap-2" role="alert">
+                    <AlertTriangle className="w-4 h-4" /> Could not load the scoreboard: {sbError}
+                  </div>
+                )}
+
+                {!sb ? (
+                  !sbError && <EmptyState icon={Trophy} title="Loading scoreboard…" />
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 xl:grid-cols-4 gap-4 w-full">
+                      <StatCard label="Total deposits" value={fmtUSD(sb.totals.deposits)} tone="text-[var(--ok)]" hint={monthName(sb.month)} />
+                      <StatCard label="Total withdrawals" value={fmtUSD(sb.totals.withdrawals)} tone="text-[var(--warn)]" hint={`${sb.totals.transactions} approved movement${sb.totals.transactions === 1 ? '' : 's'}`} />
+                      <StatCard label="Net volume" value={signed(sb.totals.net)} tone={sb.totals.net >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'} hint="Deposits minus withdrawals" />
+                      <StatCard
+                        label={sb.isCurrent ? 'Resets in' : 'Closed month'}
+                        value={sb.isCurrent ? `${daysLeft} day${daysLeft === 1 ? '' : 's'}` : monthName(sb.month)}
+                        hint={sb.isCurrent ? `Fresh board on ${new Date(sb.resetsAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: sb.timezone })} (${sb.timezone})` : 'Final figures'}
+                      />
+                    </div>
+
+                    <div className="mx-card overflow-hidden">
+                      <div className="p-4 sm:p-5 border-b border-[var(--line)] flex items-center gap-2">
+                        <Trophy className="w-4 h-4 text-[var(--warn)]" />
+                        <h3 className="text-sm font-semibold text-[var(--ink)]">Leaderboard — {monthName(sb.month)}</h3>
+                        <span className="text-xs text-[var(--muted)]">ranked by net volume</span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm min-w-[760px]">
+                          <thead>
+                            <tr className="border-b border-[var(--line)] bg-[#F8FAFC]">
+                              <th className="mx-th w-16">Rank</th>
+                              <th className="mx-th">Agent</th>
+                              <th className="mx-th text-right">Clients</th>
+                              <th className="mx-th text-right">Deposits</th>
+                              <th className="mx-th text-right">Withdrawals</th>
+                              <th className="mx-th text-right">Net volume</th>
+                              <th className="mx-th w-40" aria-label="Share of the top net volume" />
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {sb.agents.map((a) => (
+                              <tr key={a.id} className={`border-b border-[var(--line)] last:border-0 mx-row ${a.isYou ? 'bg-[var(--accent-soft)]' : ''}`}>
+                                <td className="mx-td">
+                                  {a.rank === 1 && a.net > 0 ? (
+                                    <span className="inline-flex items-center gap-1 text-[var(--warn)] font-extrabold mx-num"><Trophy className="w-4 h-4" />1</span>
+                                  ) : (
+                                    <span className="mx-num font-bold text-[var(--muted)]">{a.rank}</span>
+                                  )}
+                                </td>
+                                <td className="mx-td">
+                                  <div className="flex items-center gap-3">
+                                    <Avatar name={a.name} size={34} />
+                                    <div className="min-w-0">
+                                      <div className="font-semibold text-[var(--ink)] flex items-center gap-2 flex-wrap">
+                                        {a.name}
+                                        {a.role === 'ADMIN' && <span className="mx-badge mx-b-warn !py-0 !text-[10px]">Admin</span>}
+                                        {a.isYou && <span className="mx-badge mx-b-accent !py-0 !text-[10px]">You</span>}
+                                      </div>
+                                      <div className="text-[11px] text-[var(--faint)] mx-num">{a.transactions} movement{a.transactions === 1 ? '' : 's'}</div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="mx-td text-right mx-num text-[var(--muted)]">{a.clients}</td>
+                                <td className="mx-td text-right mx-num font-bold text-[var(--ok)]">{fmtUSD(a.deposits)}</td>
+                                <td className="mx-td text-right mx-num font-bold text-[var(--warn)]">{fmtUSD(a.withdrawals)}</td>
+                                <td className={`mx-td text-right mx-num font-extrabold ${a.net >= 0 ? 'text-[var(--ink)]' : 'text-[var(--bad)]'}`}>{signed(a.net)}</td>
+                                <td className="mx-td">
+                                  <div className="h-2 rounded-full bg-[#EEF2F7] overflow-hidden" aria-hidden="true">
+                                    <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${a.net > 0 ? Math.max(4, Math.round((a.net / topNet) * 100)) : 0}%` }} />
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                            {(sb.unattributed.transactions > 0) && (
+                              <tr className="border-t border-[var(--line)] bg-[#F8FAFC]">
+                                <td className="mx-td" />
+                                <td className="mx-td text-[var(--muted)]">
+                                  <div className="font-semibold">Unassigned clients / removed agents</div>
+                                  <div className="text-[11px] text-[var(--faint)] mx-num">{sb.unattributed.transactions} movement{sb.unattributed.transactions === 1 ? '' : 's'} · not ranked</div>
+                                </td>
+                                <td className="mx-td" />
+                                <td className="mx-td text-right mx-num text-[var(--muted)]">{fmtUSD(sb.unattributed.deposits)}</td>
+                                <td className="mx-td text-right mx-num text-[var(--muted)]">{fmtUSD(sb.unattributed.withdrawals)}</td>
+                                <td className="mx-td text-right mx-num text-[var(--muted)]">{signed(sb.unattributed.net)}</td>
+                                <td className="mx-td" />
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="px-5 py-3 border-t border-[var(--line)] text-xs text-[var(--muted)]">
+                        Counts approved deposit and withdrawal requests plus manual balance credits and debits (bonuses are not counted). Each movement is credited to the agent who owned the client when it happened, so reassigning a client never moves past volume. The board starts fresh on the 1st of each month ({sb.timezone}); earlier months stay available in the month picker.
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
+
           {activeCrmTab === 'transactions' && isAdmin && (() => {
             const q = txSearch.trim().toLowerCase();
             const matches = (t) =>
@@ -3363,12 +3539,12 @@ export default function AdminPortal() {
 
                 {/* Existing Agents List */}
                 <div className="lg:col-span-2 mx-card p-6">
-                  <h3 className="text-sm font-semibold text-[var(--ink)] pb-4 mb-4 border-b border-[var(--line)]">Registered Agents ({agents.length})</h3>
-                  {agents.length === 0 ? (
+                  <h3 className="text-sm font-semibold text-[var(--ink)] pb-4 mb-4 border-b border-[var(--line)]">Registered Agents ({teamAgents.length})</h3>
+                  {teamAgents.length === 0 ? (
                     <EmptyState icon={UserCheck} title="No custom agents created yet" />
                   ) : (
                     <div className="space-y-3">
-                      {agents.map((ag) => (
+                      {teamAgents.map((ag) => (
                         <div key={ag.id} className="flex items-center gap-3 p-3.5 bg-[var(--bg)] border border-[var(--line)] rounded-xl">
                           <Avatar name={ag.name} />
                           <div className="min-w-0 flex-1">
@@ -3659,7 +3835,7 @@ export default function AdminPortal() {
                           >
                             <option value="Unassigned">Unassigned</option>
                             {agents.map((ag) => (
-                              <option key={ag.id} value={ag.name}>{ag.name}</option>
+                              <option key={ag.id} value={ag.name}>{ag.name}{String(ag.role || '').toUpperCase() === 'ADMIN' ? ' (Admin)' : ''}</option>
                             ))}
                           </select>
                         ) : (
