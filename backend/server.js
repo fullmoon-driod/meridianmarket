@@ -457,7 +457,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r8-risk-backup', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r9-layout', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -1666,7 +1666,7 @@ app.get(
     if (!q || conv === null) return res.json({ success: true, available: false });
     const leverage = Math.min(500, Math.max(1, parseInt(req.query.leverage, 10) || DEFAULT_LEVERAGE));
     const price = (q.bid + q.ask) / 2;
-    res.json({ success: true, available: true, margin: round2((price * volume * contractMultiplier(symbol) * conv) / leverage), leverage, price });
+    res.json({ success: true, available: true, margin: round2((price * volume * contractMultiplier(symbol) * conv) / leverage), leverage, price, stopOut: STOP_OUT_LEVEL });
   }),
 );
 
@@ -1863,6 +1863,35 @@ app.post(
     const pos = await openPosition(req.clientId, req.body || {});
     const s = accountSummary(req.clientId);
     res.json({ success: true, position: publicPosition(pos), balance: s.balance, summary: s });
+  }),
+);
+// Change the stop loss / take profit of a position that is already open (0 or empty clears a level)
+app.post(
+  '/api/trade/modify',
+  clientAuth(),
+  wrap(async (req, res) => {
+    const positionId = parseInt(req.body && (req.body.positionId ?? req.body.id), 10);
+    if (!Number.isInteger(positionId)) throw new HttpError(400, 'Invalid position id.');
+    const pos = openPositions.find((p) => p.id === positionId && p.clientId === req.clientId);
+    if (!pos) throw new HttpError(404, 'Position not found (it may already be closed).');
+    const sl = Math.max(0, parseFloat(req.body.sl) || 0);
+    const tp = Math.max(0, parseFloat(req.body.tp) || 0);
+    const q = getLiveQuote(pos.symbol);
+    if ((sl || tp) && !q) throw new HttpError(409, 'No live quote right now: try again in a moment.');
+    if (pos.side === 'BUY') {
+      if (sl && sl >= q.bid) throw new HttpError(400, 'Stop loss must be below the current price for a Buy position.');
+      if (tp && tp <= q.bid) throw new HttpError(400, 'Take profit must be above the current price for a Buy position.');
+    } else {
+      if (sl && sl <= q.ask) throw new HttpError(400, 'Stop loss must be above the current price for a Sell position.');
+      if (tp && tp >= q.ask) throw new HttpError(400, 'Take profit must be below the current price for a Sell position.');
+    }
+    const upd = await dbRun(`UPDATE positions SET sl = ?, tp = ? WHERE id = ? AND client_id = ? AND status = 'OPEN'`, [sl, tp, pos.id, req.clientId]);
+    if (upd.changes !== 1) throw new HttpError(404, 'Position not found (it may already be closed).');
+    pos.sl = sl;
+    pos.tp = tp;
+    logClientActivity(req.clientId, 'MODIFY_POSITION', { positionId: pos.id, symbol: pos.symbol, sl, tp });
+    pushPositions(req.clientId);
+    res.json({ success: true, position: publicPosition(pos), summary: accountSummary(req.clientId) });
   }),
 );
 app.post(
@@ -2118,6 +2147,10 @@ app.get(
        FROM clients c LEFT JOIN crm_agents a ON c.agent_id = a.id ${scope.where} ORDER BY c.id DESC`,
       scope.params,
     );
+    const onlineIds = new Set();
+    wss.clients.forEach((w) => {
+      if (w.readyState === WebSocket.OPEN && w.ctx && w.ctx.kind === 'CLIENT') onlineIds.add(w.ctx.id);
+    });
     const docsByClient = new Map();
     (await dbAll(`SELECT id, client_id, doc_type, file_name, mime_type, stored_name, created_at FROM kyc_documents ORDER BY id`)).forEach((d) => {
       if (!docsByClient.has(d.client_id)) docsByClient.set(d.client_id, []);
@@ -2142,6 +2175,7 @@ app.get(
         equity: s.equity,
         margin_used: s.marginUsed,
         open_positions: s.openCount,
+        is_online: onlineIds.has(c.id),
         must_change_password: !!c.must_change_password,
         reset_requested: c.reset_requests > 0,
         ...kycFields(c, docs.length),
@@ -2338,19 +2372,19 @@ app.post(
       return res.json({ success: true, message: 'Client unassigned successfully.' });
     }
     let agent = null;
-    if (agentId) agent = await dbGet(`SELECT id FROM crm_agents WHERE id = ?`, [agentId]);
+    if (agentId) agent = await dbGet(`SELECT id, name FROM crm_agents WHERE id = ?`, [agentId]);
     else {
       const name = String(assignedAgent || '').trim();
-      agent = await dbGet(`SELECT id FROM crm_agents WHERE LOWER(TRIM(name)) = LOWER(?)`, [name]);
+      agent = await dbGet(`SELECT id, name FROM crm_agents WHERE LOWER(TRIM(name)) = LOWER(?)`, [name]);
       if (!agent && name) {
-        const fuzzy = await dbAll(`SELECT id FROM crm_agents WHERE LOWER(name) LIKE LOWER(?)`, [`%${name}%`]);
+        const fuzzy = await dbAll(`SELECT id, name FROM crm_agents WHERE LOWER(name) LIKE LOWER(?)`, [`%${name}%`]);
         if (fuzzy.length === 1) agent = fuzzy[0]; // only when it is unambiguous
       }
     }
     if (!agent) throw new HttpError(404, 'Agent not found in database.');
     await dbRun(`UPDATE clients SET agent_id = ? WHERE id = ?`, [agent.id, id]);
     await refreshAccount(id, { notify: false });
-    logClientActivity(id, 'AGENT_ASSIGNED', { agentId: agent.id, assignedAgent, by: req.auth.name });
+    logClientActivity(id, 'AGENT_ASSIGNED', { agentId: agent.id, assignedAgent: agent.name || assignedAgent, by: req.auth.name });
     notifyStaffRefresh('AGENT_CHANGED', id);
     res.json({ success: true, message: 'Agent assigned successfully.' });
   }),
@@ -2782,7 +2816,8 @@ app.get(
     const id = parseClientId(req.params.clientId);
     if (!id) throw new HttpError(400, 'Invalid client ID.');
     await getClientForStaff(req.auth, id);
-    const rows = await dbAll(`SELECT * FROM client_logs WHERE client_id = ? ORDER BY id DESC LIMIT 50`, [id]);
+    const limit = Math.min(300, Math.max(1, parseInt(req.query.limit, 10) || 50));
+    const rows = await dbAll(`SELECT * FROM client_logs WHERE client_id = ? ORDER BY id DESC LIMIT ?`, [id, limit]);
     res.json({
       logs: rows.map((r) => {
         let details = {};

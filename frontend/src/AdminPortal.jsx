@@ -45,7 +45,9 @@ import {
   Inbox,
   Trophy,
   LogIn,
-  TrendingDown
+  TrendingDown,
+  Download,
+  Star
 } from 'lucide-react';
 
 /* =====================================================================
@@ -261,8 +263,10 @@ select.mx-field{padding-right:1.6rem}
 .mx-nav-count{margin-left:auto;font-size:.6875rem;font-weight:700;padding:.05rem .45rem;border-radius:999px;background:#E2E8F0;color:#475569}
 .mx-nav-count.warn{background:#FEF3C7;color:#B45309}
 .mx-nav.active .mx-nav-count{background:rgba(255,255,255,.25);color:#fff}
-.mx-th{padding:.75rem 1.25rem;font-size:.6875rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#64748B;text-align:left;white-space:nowrap}
+.mx-th{padding:.75rem 1.25rem;font-size:.6875rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#64748B;text-align:left;white-space:nowrap;position:sticky;top:0;z-index:2;background:#F8FAFC}
 .mx-td{padding:.9rem 1.25rem;vertical-align:middle}
+.mx-compact .mx-td{padding-top:.4rem;padding-bottom:.4rem}
+.mx-compact .mx-th{padding-top:.5rem;padding-bottom:.5rem}
 .mx-row{transition:background .15s}
 .mx-row:hover{background:var(--accent-soft)}
 .mx-chip{border:1px solid var(--line);background:#fff;color:#475569;border-radius:999px;padding:.3rem .8rem;font-size:.75rem;font-weight:700;transition:.15s;display:inline-flex;gap:.4rem;align-items:center}
@@ -337,6 +341,59 @@ const timeAgo = (v) => {
   const hr = Math.floor(min / 60);
   if (hr < 24) return `${hr} h ago`;
   return `${Math.floor(hr / 24)} d ago`;
+};
+// One line of a client's history, in plain words. Contact details are never shown here.
+const LOG_REASON = { STOP_LOSS: 'stop loss', TAKE_PROFIT: 'take profit', STOP_OUT: 'margin call' };
+const describeLog = (l) => {
+  const d = l.details || {};
+  const side = (v) => (String(v).toUpperCase() === 'BUY' ? 'Buy' : 'Sell');
+  const money = (n) => fmtUSD(Math.abs(Number(n) || 0));
+  const by = d.by ? ` by ${d.by}` : '';
+  switch (l.action_type) {
+    case 'ACCOUNT_CREATED': return { kind: 'account', title: 'Account created' };
+    case 'CLIENT_LOGIN': return { kind: 'login', title: 'Logged in to the trading platform' };
+    case 'PLACE_ORDER': return { kind: 'trade', title: `Opened ${d.symbol || 'a position'} ${side(d.side)} ${d.volume} lots${d.openPrice ? ` @ ${fmtPrice(d.openPrice)}` : ''}` };
+    case 'CLOSE_POSITION': return { kind: 'trade', title: `Closed ${d.symbol || 'a position'} · P&L ${fmtPnl(d.realizedPnL)}${LOG_REASON[d.reason] ? ` (${LOG_REASON[d.reason]})` : ''}` };
+    case 'MODIFY_POSITION': return { kind: 'trade', title: `Changed stop loss / take profit on ${d.symbol || 'a position'}` };
+    case 'DEPOSIT_REQUESTED': return { kind: 'cash', title: `Requested a deposit of ${money(d.amount)}${d.method ? ` via ${d.method}` : ''}` };
+    case 'WITHDRAWAL_REQUESTED': return { kind: 'cash', title: `Requested a withdrawal of ${money(d.amount)}${d.method ? ` via ${d.method}` : ''}` };
+    case 'DEPOSIT_APPROVED': return { kind: 'cash', title: `Deposit of ${money(d.amount)} approved${by}` };
+    case 'DEPOSIT_REJECTED': return { kind: 'cash', title: `Deposit of ${money(d.amount)} rejected${by}` };
+    case 'WITHDRAWAL_APPROVED': return { kind: 'cash', title: `Withdrawal of ${money(d.amount)} approved${by}` };
+    case 'WITHDRAWAL_REJECTED': return { kind: 'cash', title: `Withdrawal of ${money(d.amount)} rejected${by}` };
+    case 'ADMIN_BONUS_ADDED': return { kind: 'cash', title: `Bonus of ${money(d.amount)} added${by}` };
+    case 'ADMIN_BALANCE_ADJUSTMENT': return { kind: 'cash', title: `Balance adjusted ${Number(d.amount) >= 0 ? '+' : '-'}${money(d.amount)}${by}` };
+    case 'KYC_SUBMITTED': return { kind: 'kyc', title: 'Submitted KYC documents' };
+    case 'KYC_APPROVED': return { kind: 'kyc', title: `KYC approved${by}` };
+    case 'KYC_REJECTED': return { kind: 'kyc', title: `KYC rejected${by}${d.note ? `: ${d.note}` : ''}` };
+    case 'AGENT_ASSIGNED': return { kind: 'account', title: `Assigned to ${d.assignedAgent || 'an agent'}${by}` };
+    case 'AGENT_UNASSIGNED': return { kind: 'account', title: `Taken off their agent${by}` };
+    case 'PASSWORD_RESET_REQUESTED': return { kind: 'account', title: 'Asked for a password reset' };
+    case 'PASSWORD_RESET': return { kind: 'account', title: `Password reset${d.by ? ` by ${d.by}` : ''}` };
+    case 'PASSWORD_CHANGED': return { kind: 'account', title: 'Chose a new password' };
+    default: return { kind: 'account', title: String(l.action_type || 'Event').toLowerCase().replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) };
+  }
+};
+const TIMELINE_ICON = { login: LogIn, trade: TrendingUp, cash: Banknote, kyc: ShieldCheck, call: Phone, account: Info };
+const TIMELINE_TONE = { login: 'text-sky-700 bg-sky-50 border-sky-200', trade: 'text-emerald-700 bg-emerald-50 border-emerald-200', cash: 'text-amber-700 bg-amber-50 border-amber-200', kyc: 'text-violet-700 bg-violet-50 border-violet-200', call: 'text-slate-700 bg-slate-50 border-slate-200', account: 'text-slate-600 bg-slate-50 border-slate-200' };
+const logTime = (v) => {
+  const raw = String(v || '');
+  return new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(raw) ? raw : raw.replace(' ', 'T') + 'Z').getTime() || 0;
+};
+const csvCell = (v) => {
+  const t = String(v === null || v === undefined ? '' : v);
+  return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+};
+const downloadCsv = (filename, rows) => {
+  const blob = new Blob(['﻿' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 // Short two-tone chime for new cash requests (browsers only allow sound after the user has clicked the page once)
 const playPing = () => {
@@ -1012,6 +1069,16 @@ export default function AdminPortal() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [kycFilter, setKycFilter] = useState('ALL');
+  const [agentFilter, setAgentFilter] = useState('ALL');
+  const [onlineOnly, setOnlineOnly] = useState(false);
+  const [minBal, setMinBal] = useState('');
+  const [maxBal, setMaxBal] = useState('');
+  const [density, setDensity] = useState(() => (loadJSON('meridian_crm_density', 'comfortable') === 'compact' ? 'compact' : 'comfortable'));
+  const [savedViews, setSavedViews] = useState([]);
+  const [viewName, setViewName] = useState('');
+  const [savingView, setSavingView] = useState(false);
+  const [lastSyncAt, setLastSyncAt] = useState(0);
+  const [timeline, setTimeline] = useState({ id: null, rows: [], loaded: false });
   const [navOpen, setNavOpen] = useState(false);
 
   // The server is the single source of truth for client data. Nothing about clients (balances, KYC,
@@ -1143,6 +1210,7 @@ export default function AdminPortal() {
         return;
       }
       setSyncError('');
+      setLastSyncAt(Date.now());
       const today = new Date().toISOString().split('T')[0];
       setClients(
         rawClients.map((c) => ({
@@ -1174,6 +1242,7 @@ export default function AdminPortal() {
           resetRequested: !!c.reset_requested,
           mustChangePassword: !!c.must_change_password,
           isOnline: c.isOnline !== undefined ? c.isOnline : true,
+          onlineNow: !!c.is_online,
           callNotes: c.callNotes || [],
           createdAt: c.created_at ? String(c.created_at).slice(0, 10) : today,
           lastContact: c.lastContact || today
@@ -1293,7 +1362,7 @@ export default function AdminPortal() {
   const fetchScoreboardRef = useRef(null);
   fetchScoreboardRef.current = fetchScoreboard;
   useEffect(() => {
-    if (!currentUser || activeCrmTab !== 'scoreboard') return undefined;
+    if (!currentUser || !(activeCrmTab === 'scoreboard' || (activeCrmTab === 'dashboard' && currentUser.role !== 'ADMIN'))) return undefined;
     fetchScoreboard();
     const timer = setInterval(fetchScoreboard, 30000); // also refreshed instantly by live events
     return () => clearInterval(timer);
@@ -1584,9 +1653,48 @@ export default function AdminPortal() {
           ((c.email || '').toLowerCase().includes(q) || (c.ip || '').toLowerCase().includes(q)));
       const matchesStatus = statusFilter === 'ALL' || c.stage === statusFilter;
       const matchesKyc = kycFilter === 'ALL' || c.kycStatus === kycFilter;
-      return matchesSearch && matchesStatus && matchesKyc;
+      const matchesAgent = agentFilter === 'ALL' || (c.assignedAgent || 'Unassigned') === agentFilter;
+      const matchesOnline = !onlineOnly || c.onlineNow;
+      const lo = minBal === '' ? null : parseFloat(minBal);
+      const hi = maxBal === '' ? null : parseFloat(maxBal);
+      const matchesBal = (lo === null || isNaN(lo) || c.balanceUSD >= lo) && (hi === null || isNaN(hi) || c.balanceUSD <= hi);
+      return matchesSearch && matchesStatus && matchesKyc && matchesAgent && matchesOnline && matchesBal;
     });
-  }, [scopedClients, searchQuery, statusFilter, kycFilter, currentUser]);
+  }, [scopedClients, searchQuery, statusFilter, kycFilter, agentFilter, onlineOnly, minBal, maxBal, currentUser]);
+
+  // Saved views (per signed-in user, kept in this browser)
+  const viewsKey = currentUser ? `meridian_crm_views_${currentUser.email || currentUser.name}` : '';
+  useEffect(() => {
+    setSavedViews(viewsKey ? (loadJSON(viewsKey, []) || []).filter((v) => v && v.id && v.name) : []);
+  }, [viewsKey]);
+  const persistViews = (next) => {
+    setSavedViews(next);
+    try {
+      localStorage.setItem(viewsKey, JSON.stringify(next));
+    } catch {
+      /* storage unavailable: views last for this visit only */
+    }
+  };
+  const currentFilters = () => ({ q: searchQuery, kyc: kycFilter, stage: statusFilter, agent: agentFilter, online: onlineOnly, min: minBal, max: maxBal });
+  const applyFilters = (f) => {
+    setSearchQuery(f.q || '');
+    setKycFilter(f.kyc || 'ALL');
+    setStatusFilter(f.stage || 'ALL');
+    setAgentFilter(f.agent || 'ALL');
+    setOnlineOnly(!!f.online);
+    setMinBal(f.min || '');
+    setMaxBal(f.max || '');
+  };
+  const clearFilters = () => applyFilters({});
+  const filtersActive = searchQuery || kycFilter !== 'ALL' || statusFilter !== 'ALL' || agentFilter !== 'ALL' || onlineOnly || minBal !== '' || maxBal !== '';
+  const saveView = (e) => {
+    e.preventDefault();
+    const name = viewName.trim().slice(0, 40);
+    if (!name) return;
+    persistViews([...savedViews.filter((v) => v.name.toLowerCase() !== name.toLowerCase()), { id: `v${Date.now()}`, name, filters: currentFilters() }].slice(-12));
+    setViewName('');
+    setSavingView(false);
+  };
 
   useEffect(() => {
     if (visibleClients.length > 0 && !visibleClients.some((c) => c.id === selectedClientId)) {
@@ -1608,6 +1716,29 @@ export default function AdminPortal() {
     setProfileClientId(id);
     setProfileTab(tab);
   };
+  // The open client's history (logins, trades, cash, KYC, assignments): refreshed while the panel stays open
+  const profileDbId = profileClient ? profileClient.dbId : null;
+  useEffect(() => {
+    if (!profileDbId) return undefined;
+    let alive = true;
+    setTimeline({ id: profileDbId, rows: [], loaded: false });
+    const load = async () => {
+      try {
+        const res = await apiFetch(`/api/crm/client/${profileDbId}/activity?limit=150`);
+        if (!res.ok) return;
+        const d = await readJson(res);
+        if (alive && Array.isArray(d.logs)) setTimeline({ id: profileDbId, rows: d.logs, loaded: true });
+      } catch {
+        /* the next refresh will catch up */
+      }
+    };
+    load();
+    const t = setInterval(load, 10000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [profileDbId]);
 
   // -------------------------------------------------------------
   // KYC REVIEW  (Admins and Agents; agents limited to their own clients)
@@ -2483,6 +2614,27 @@ export default function AdminPortal() {
   // MAIN DASHBOARD LAYOUT
   // -------------------------------------------------------------
   const pendingQueue = scopedClients.filter((c) => c.kycStatus === 'PENDING');
+  // "Needs attention" on the dashboard: everything that is waiting on a person, in one place
+  const nearStopOut = portfolioRows.filter((r) => r.marginUsed > 0 && (r.equity / r.marginUsed) * 100 < 100);
+  const unassignedClients = isAdmin ? scopedClients.filter((c) => !c.assignedAgent || c.assignedAgent === 'Unassigned') : [];
+  const resetClients = scopedClients.filter((c) => c.resetRequested);
+  const onlineClients = scopedClients.filter((c) => c.onlineNow);
+  const attentionItems = [
+    ...(isAdmin ? [{ key: 'cash', n: txStats.count, label: 'Cash requests to approve', icon: Banknote, go: () => goTab('transactions') }] : []),
+    { key: 'kyc', n: pendingQueue.filter((c) => c.kycDocs.length > 0 || c.kycSubmittedAt).length, label: 'KYC awaiting review', icon: ShieldCheck, go: () => { setKycFilter('PENDING'); goTab('kyc'); } },
+    { key: 'margin', n: nearStopOut.length, label: 'Near stop-out (margin level under 100%)', icon: AlertTriangle, go: () => goTab('portfolios') },
+    ...(isAdmin ? [{ key: 'unassigned', n: unassignedClients.length, label: 'New clients without an agent', icon: UserPlus, go: () => { clearFilters(); setAgentFilter('Unassigned'); goTab('clients'); } }] : []),
+    { key: 'reset', n: resetClients.length, label: 'Password reset requests', icon: Key, go: () => resetClients[0] && openProfile(resetClients[0].id) }
+  ];
+  const attentionTotal = attentionItems.reduce((t, i) => t + i.n, 0);
+  const followUps = isAdmin
+    ? []
+    : scopedClients
+        .map((c) => ({ c, last: Math.max(0, ...callLogs.filter((l) => l.clientId === c.id).map((l) => new Date(l.ts).getTime() || 0)) }))
+        .filter((x) => x.last < Date.now() - 7 * 86400000)
+        .sort((a, b) => b.c.balanceUSD - a.c.balanceUSD)
+        .slice(0, 5);
+  const myRank = !isAdmin && scoreboard && Array.isArray(scoreboard.agents) ? scoreboard.agents.find((a) => a.isYou) : null;
   const stageCounts = stageOptions.map((s) => ({ stage: s, n: scopedClients.filter((c) => c.stage === s).length }));
   const maxStage = Math.max(1, ...stageCounts.map((s) => s.n));
   const recentActivity = auditLogs.filter((l) => isAdmin || l.user === currentUser.name || l.user === 'System').slice(0, 6);
@@ -2528,6 +2680,11 @@ export default function AdminPortal() {
               <Activity className="w-3 h-3" />
               {syncError ? 'Sync issue' : liveLink === 'live' ? 'Live' : 'Reconnecting'}
             </span>
+            {lastSyncAt > 0 && (
+              <span className="hidden lg:inline text-[11px] text-[var(--muted)] mx-num" title="When the client list was last refreshed from the server (every 5 seconds, and instantly on live events)">
+                Updated {new Date(lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+              </span>
+            )}
             {(
               <div className="relative" ref={bellRef}>
                 <button
@@ -2678,6 +2835,107 @@ export default function AdminPortal() {
                 title={`Welcome back, ${currentUser.name.split(' ')[0]}`}
                 subtitle={isAdmin ? 'Firm-wide overview of clients, compliance and communications.' : 'Overview of the accounts assigned to you.'}
               />
+              <div className="mx-card p-4 sm:p-5">
+                <div className="flex items-center justify-between gap-3 mb-3">
+                  <h3 className="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+                    <AlertTriangle className={`w-4 h-4 ${attentionTotal > 0 ? 'text-[var(--warn)]' : 'text-[var(--ok)]'}`} /> Needs attention
+                  </h3>
+                  <span className={`text-xs font-semibold ${attentionTotal > 0 ? 'text-[var(--warn)]' : 'text-[var(--ok)]'}`}>{attentionTotal === 0 ? 'All clear' : `${attentionTotal} item${attentionTotal === 1 ? '' : 's'} waiting`}</span>
+                </div>
+                <div className={`grid grid-cols-2 lg:grid-cols-3 ${isAdmin ? 'xl:grid-cols-6' : 'xl:grid-cols-4'} gap-3`}>
+                  {attentionItems.map((it) => {
+                    const Icon = it.icon;
+                    return (
+                      <button
+                        key={it.key}
+                        type="button"
+                        disabled={it.n === 0}
+                        onClick={it.go}
+                        className={`text-left rounded-xl border p-3.5 transition ${it.n > 0 ? 'border-amber-200 bg-amber-50 hover:border-amber-300' : 'border-[var(--line)] bg-[var(--bg)] opacity-70 cursor-default'}`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <Icon className={`w-4 h-4 ${it.n > 0 ? 'text-[var(--warn)]' : 'text-[var(--muted)]'}`} />
+                          <span className={`mx-num text-xl font-bold ${it.n > 0 ? 'text-[var(--ink)]' : 'text-[var(--muted)]'}`}>{it.n}</span>
+                        </div>
+                        <div className="text-[11px] font-medium text-slate-600 mt-1.5 leading-snug">{it.label}</div>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    disabled={onlineClients.length === 0}
+                    onClick={() => { clearFilters(); setOnlineOnly(true); goTab('clients'); }}
+                    className="text-left rounded-xl border border-[var(--line)] bg-white hover:border-[var(--accent-line)] p-3.5 transition disabled:opacity-70 disabled:cursor-default"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-block w-2.5 h-2.5 rounded-full bg-[var(--ok)]" />
+                      <span className="mx-num text-xl font-bold text-[var(--ink)]">{onlineClients.length}</span>
+                    </div>
+                    <div className="text-[11px] font-medium text-slate-600 mt-1.5 leading-snug">{isAdmin ? 'Clients online now' : 'Your clients online now'}</div>
+                  </button>
+                </div>
+              </div>
+              {!isAdmin && (
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+                  <div className="mx-card p-6 xl:col-span-2">
+                    <h3 className="text-sm font-semibold text-[var(--ink)] mb-1 flex items-center gap-2"><Bell className="w-4 h-4 text-[var(--accent)]" /> Your clients' activity</h3>
+                    <p className="text-xs text-[var(--muted)] mb-4">Logins, deposit and withdrawal requests and trades. View-only: cash requests are approved by the admin.</p>
+                    {alerts.length === 0 ? (
+                      <EmptyState icon={Inbox} title="No client activity yet" text="When your clients go online, request a deposit or withdrawal, or open a trade, it shows up here." />
+                    ) : (
+                      <ul className="divide-y divide-[var(--line)]">
+                        {alerts.slice(0, 8).map((a) => {
+                          const kind = a.kind === 'CLIENT_ONLINE' ? 'login' : a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST' ? 'cash' : 'trade';
+                          const Icon = TIMELINE_ICON[kind];
+                          return (
+                            <li key={a.id} className="py-2.5 flex items-start gap-3">
+                              <span className={`p-1.5 rounded-lg border shrink-0 ${TIMELINE_TONE[kind]}`}><Icon className="w-3.5 h-3.5" /></span>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-sm text-[var(--ink)]">{a.message}</div>
+                                <div className="text-[11px] text-[var(--muted)]">{timeAgo(a.createdAt)}</div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="space-y-6">
+                    <div className="mx-card p-6">
+                      <h3 className="text-sm font-semibold text-[var(--ink)] mb-1 flex items-center gap-2"><Trophy className="w-4 h-4 text-[var(--warn)]" /> Your rank this month</h3>
+                      {myRank ? (
+                        <>
+                          <div className="mx-num text-3xl font-extrabold text-[var(--ink)] mt-2">#{myRank.rank}<span className="text-sm font-semibold text-[var(--muted)]"> of {scoreboard.agents.length}</span></div>
+                          <div className="text-xs text-[var(--muted)] mt-1">Net volume <b className={`mx-num ${myRank.net >= 0 ? 'text-[var(--ok)]' : 'text-[var(--bad)]'}`}>{`${myRank.net >= 0 ? '+' : '-'}${fmtUSD(Math.abs(myRank.net))}`}</b> · deposits {fmtUSD(myRank.deposits)} · withdrawals {fmtUSD(myRank.withdrawals)}</div>
+                        </>
+                      ) : (
+                        <div className="text-xs text-[var(--muted)] mt-2">{sbError || 'Loading…'}</div>
+                      )}
+                      <button type="button" className="mx-btn w-full mt-4" onClick={() => goTab('scoreboard')}>Open scoreboard</button>
+                    </div>
+                    <div className="mx-card p-6">
+                      <h3 className="text-sm font-semibold text-[var(--ink)] mb-1">Follow up</h3>
+                      <p className="text-xs text-[var(--muted)] mb-3">Your clients with no call logged in the last 7 days</p>
+                      {followUps.length === 0 ? (
+                        <div className="text-xs text-[var(--muted)]">Everyone has been contacted recently.</div>
+                      ) : (
+                        <ul className="divide-y divide-[var(--line)]">
+                          {followUps.map(({ c, last }) => (
+                            <li key={c.id} className="py-2 flex items-center gap-2.5">
+                              <Avatar name={c.name} size={28} />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-sm text-[var(--ink)] truncate">{c.name}</div>
+                                <div className="text-[11px] text-[var(--muted)]">{last ? `Last call ${timeAgo(last)}` : 'No call logged'} · {fmtUSD(c.balanceUSD)}</div>
+                              </div>
+                              <button type="button" className="mx-btn mx-btn-sm" onClick={() => openProfile(c.id)}>Open</button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
               {isAdmin && txStats.count > 0 && (
                 <div className="mx-card px-5 py-4 flex flex-wrap items-center justify-between gap-3 !border-amber-200 !bg-amber-50">
                   <div className="flex items-center gap-3 min-w-0">
@@ -2859,9 +3117,97 @@ export default function AdminPortal() {
                   ))}
                 </select>
               </div>
+              <div className="mx-card p-4 space-y-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {isAdmin && (
+                    <select value={agentFilter} onChange={(e) => setAgentFilter(e.target.value)} aria-label="Filter by agent" className="mx-field !w-auto min-w-[160px]">
+                      <option value="ALL">All agents</option>
+                      <option value="Unassigned">Unassigned</option>
+                      {agents.map((ag) => (
+                        <option key={ag.id} value={ag.name}>{ag.name}{String(ag.role || '').toUpperCase() === 'ADMIN' ? ' (Admin)' : ''}</option>
+                      ))}
+                    </select>
+                  )}
+                  <button type="button" className={`mx-chip ${onlineOnly ? 'on' : ''}`} aria-pressed={onlineOnly} onClick={() => setOnlineOnly((v) => !v)}>
+                    <span className={`inline-block w-2 h-2 rounded-full ${onlineOnly ? 'bg-white' : 'bg-[var(--ok)]'}`} /> Online now
+                    <span className="mx-num opacity-70">{scopedClients.filter((c) => c.onlineNow).length}</span>
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <input type="number" min="0" inputMode="decimal" placeholder="Min balance" aria-label="Minimum balance" value={minBal} onChange={(e) => setMinBal(e.target.value)} className="mx-field !w-32 !py-1.5" />
+                    <span className="text-[var(--muted)] text-xs">to</span>
+                    <input type="number" min="0" inputMode="decimal" placeholder="Max balance" aria-label="Maximum balance" value={maxBal} onChange={(e) => setMaxBal(e.target.value)} className="mx-field !w-32 !py-1.5" />
+                  </div>
+                  {filtersActive && (
+                    <button type="button" className="mx-btn mx-btn-sm" onClick={clearFilters}>
+                      <X className="w-3.5 h-3.5" /> Clear filters
+                    </button>
+                  )}
+                  <div className="flex items-center gap-2 lg:ml-auto">
+                    <div className="flex rounded-lg border border-[var(--line)] overflow-hidden text-xs font-bold" role="group" aria-label="Row density">
+                      {['comfortable', 'compact'].map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          aria-pressed={density === d}
+                          onClick={() => {
+                            setDensity(d);
+                            try {
+                              localStorage.setItem('meridian_crm_density', JSON.stringify(d));
+                            } catch {
+                              /* storage unavailable */
+                            }
+                          }}
+                          className={`px-3 py-1.5 capitalize ${density === d ? 'bg-[var(--accent)] text-white' : 'bg-white text-slate-600 hover:bg-[var(--accent-soft)]'}`}
+                        >
+                          {d}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      className="mx-btn mx-btn-sm"
+                      disabled={visibleClients.length === 0}
+                      onClick={() =>
+                        downloadCsv(
+                          `clients-${new Date().toISOString().slice(0, 10)}.csv`,
+                          [
+                            ['Client ID', 'Name', ...(isAdmin ? ['Email', 'Phone', 'IP'] : []), 'Stage', 'KYC', 'Balance', 'Bonus', 'Equity', 'Open positions', 'Agent', 'Online'],
+                            ...visibleClients.map((c) => [c.id, c.name, ...(isAdmin ? [c.email, c.phone, c.ip] : []), prettyStage(c.stage), c.kycStatus, c.balanceUSD.toFixed(2), c.bonusUSD.toFixed(2), equityOf(c).toFixed(2), c.openCount, c.assignedAgent || 'Unassigned', c.onlineNow ? 'yes' : 'no'])
+                          ]
+                        )
+                      }
+                    >
+                      <Download className="w-3.5 h-3.5" /> Export CSV
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--line)]">
+                  <span className="mx-eyebrow flex items-center gap-1.5"><Star className="w-3.5 h-3.5" /> Saved views</span>
+                  {savedViews.length === 0 && !savingView && <span className="text-xs text-[var(--muted)]">Set up filters, then save them as a view for one-click access.</span>}
+                  {savedViews.map((v) => (
+                    <span key={v.id} className="mx-chip !pr-1.5">
+                      <button type="button" onClick={() => applyFilters(v.filters || {})} className="font-bold">{v.name}</button>
+                      <button type="button" aria-label={`Delete view ${v.name}`} onClick={() => persistViews(savedViews.filter((x) => x.id !== v.id))} className="p-0.5 rounded-full hover:bg-black/10">
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {savingView ? (
+                    <form onSubmit={saveView} className="flex items-center gap-1.5">
+                      <input autoFocus value={viewName} onChange={(e) => setViewName(e.target.value)} placeholder="View name" aria-label="View name" maxLength={40} className="mx-field !py-1.5 !w-40" />
+                      <button type="submit" className="mx-btn mx-btn-sm mx-btn-primary" disabled={!viewName.trim()}>Save</button>
+                      <button type="button" className="mx-btn mx-btn-sm" onClick={() => { setSavingView(false); setViewName(''); }}>Cancel</button>
+                    </form>
+                  ) : (
+                    <button type="button" className="mx-btn mx-btn-sm" onClick={() => setSavingView(true)} disabled={!filtersActive} title={filtersActive ? 'Save the current filters as a view' : 'Choose some filters first'}>
+                      Save current filters
+                    </button>
+                  )}
+                </div>
+              </div>
 
-              <div className="mx-card overflow-hidden">
-                <div className="overflow-x-auto">
+              <div className={`mx-card overflow-hidden ${density === 'compact' ? 'mx-compact' : ''}`}>
+                <div className="overflow-auto max-h-[calc(100vh-260px)]">
                   <table className="w-full text-sm min-w-[980px]">
                     <thead>
                       <tr className="border-b border-[var(--line)] bg-[#F8FAFC]">
@@ -2897,6 +3243,7 @@ export default function AdminPortal() {
                                 <div className="min-w-0">
                                   <div className="font-semibold text-[var(--ink)] flex items-center gap-2 flex-wrap">
                                     {client.name}
+                                    {client.onlineNow && <span title="Online now" aria-label="Online now" className="inline-block w-2 h-2 rounded-full bg-[var(--ok)]" />}
                                     {client.resetRequested && <span className="mx-badge mx-b-warn !py-0 !text-[10px]">Reset requested</span>}
                                   </div>
                                   <div className="text-xs text-[var(--muted)]">{client.email}</div>
@@ -3841,7 +4188,7 @@ export default function AdminPortal() {
                 )}
               </div>
               <div className="flex gap-1 mt-4 -mb-5" role="tablist">
-                {[['overview', 'Overview'], ['kyc', 'KYC'], ['whatsapp', 'WhatsApp'], ['calls', 'Calls']].map(([k, l]) => (
+                {[['overview', 'Overview'], ['timeline', 'Timeline'], ['kyc', 'KYC'], ['whatsapp', 'WhatsApp'], ['calls', 'Calls']].map(([k, l]) => (
                   <button
                     key={k}
                     type="button"
@@ -3905,6 +4252,29 @@ export default function AdminPortal() {
                       </>
                     );
                   })()}
+                  {(() => {
+                    const cash = timeline.id === profileClient.dbId ? timeline.rows.map((l) => ({ l, ...describeLog(l) })).filter((x) => x.kind === 'cash').slice(0, 5) : [];
+                    return (
+                      <div>
+                        <div className="mx-eyebrow mb-2 flex items-center gap-2">
+                          <Banknote className="w-3.5 h-3.5" /> Recent cash activity
+                          <button type="button" className="ml-auto text-[11px] font-semibold text-[var(--accent)] hover:underline normal-case tracking-normal" onClick={() => setProfileTab('timeline')}>Full timeline</button>
+                        </div>
+                        {cash.length === 0 ? (
+                          <div className="text-xs text-[var(--muted)] rounded-xl border border-dashed border-[var(--line-strong)] p-3 text-center">{timeline.loaded ? 'No deposits or withdrawals yet' : 'Loading…'}</div>
+                        ) : (
+                          <ul className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                            {cash.map(({ l, title }) => (
+                              <li key={l.id} className="flex items-center gap-3 px-3 py-2.5 text-xs">
+                                <span className="text-[var(--ink)]">{title}</span>
+                                <span className="ml-auto text-[var(--muted)] shrink-0">{timeAgo(logTime(l.created_at))}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {profileClient.resetRequested && (
                     <div className="rounded-xl border border-[rgba(245,181,61,.4)] bg-[rgba(245,181,61,.07)] p-3.5 text-sm text-slate-700">
                       This client asked to reset their password. Verify who you are speaking to, then use <b>Reset password</b>.
@@ -3951,6 +4321,45 @@ export default function AdminPortal() {
                       </dd>
                     </div>
                   </dl>
+                </div>
+              )}
+
+              {profileTab === 'timeline' && (
+                <div className="p-5">
+                  {(() => {
+                    const server = timeline.id === profileClient.dbId ? timeline.rows.map((l) => ({ key: `l${l.id}`, ts: logTime(l.created_at), ...describeLog(l) })) : [];
+                    const calls = callLogs
+                      .filter((c) => c.clientId === profileClient.id)
+                      .map((c) => ({ key: `c${c.id}`, ts: new Date(c.ts).getTime() || 0, kind: 'call', title: `${c.channel === 'whatsapp' ? 'WhatsApp call' : 'Call'}${c.agent ? ` by ${c.agent}` : ''} · ${(CALL_STATUS_META[c.status] || { label: c.status }).label}` }));
+                    const rows = [...server, ...calls].sort((a, b) => b.ts - a.ts);
+                    if (!timeline.loaded && rows.length === 0) return <EmptyState icon={Clock} title="Loading history…" />;
+                    if (rows.length === 0) return <EmptyState icon={Clock} title="Nothing recorded yet" text="Logins, trades, deposits, KYC steps and agent changes appear here as they happen." />;
+                    let lastDay = '';
+                    return (
+                      <ol className="space-y-1">
+                        {rows.map((r) => {
+                          const day = r.ts ? new Date(r.ts).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) : '';
+                          const head = day !== lastDay;
+                          lastDay = day;
+                          const Icon = TIMELINE_ICON[r.kind] || Info;
+                          return (
+                            <li key={r.key}>
+                              {head && <div className="mx-eyebrow pt-4 pb-2">{day}</div>}
+                              <div className="flex items-start gap-3 py-1.5">
+                                <span className={`p-1.5 rounded-lg border shrink-0 ${TIMELINE_TONE[r.kind] || TIMELINE_TONE.account}`}>
+                                  <Icon className="w-3.5 h-3.5" />
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-sm text-[var(--ink)]">{r.title}</div>
+                                  <div className="text-[11px] text-[var(--muted)] mx-num">{r.ts ? new Date(r.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}</div>
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    );
+                  })()}
                 </div>
               )}
 

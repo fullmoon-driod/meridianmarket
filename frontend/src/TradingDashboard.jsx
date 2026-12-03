@@ -267,6 +267,149 @@ const BTN_GHOST =
   'bg-white hover:bg-blue-50 border border-slate-200 hover:border-blue-300 text-slate-700 hover:text-blue-700 font-bold rounded-xl transition';
 const fmtUSD = (n) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 // The client's own deposit / withdrawal requests and where each one stands
+// Minimal QR Code encoder: byte mode, error correction L, versions 1-6 (up to 134 characters).
+// Returns an array of rows (arrays of 0/1), or null when the text is too long.
+function makeQr(text) {
+  const bytes = Array.from(unescape(encodeURIComponent(String(text))), (c) => c.charCodeAt(0));
+  const SPEC = [
+    null,
+    { cap: 19, ecc: 7, blocks: 1 },
+    { cap: 34, ecc: 10, blocks: 1 },
+    { cap: 55, ecc: 15, blocks: 1 },
+    { cap: 80, ecc: 20, blocks: 1 },
+    { cap: 108, ecc: 26, blocks: 1 },
+    { cap: 136, ecc: 18, blocks: 2 },
+  ];
+  let ver = 0;
+  for (let v = 1; v <= 6; v++) if (bytes.length <= SPEC[v].cap - 2) { ver = v; break; }
+  if (!ver) return null;
+  const { cap, ecc, blocks } = SPEC[ver];
+  // --- data bits
+  const bits = [];
+  const put = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  put(4, 4); put(bytes.length, 8); bytes.forEach((b) => put(b, 8));
+  put(0, Math.min(4, cap * 8 - bits.length));
+  while (bits.length % 8) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  for (let pad = 0xec; data.length < cap; pad = pad === 0xec ? 0x11 : 0xec) data.push(pad);
+  // --- Reed-Solomon over GF(256)
+  const EXP = new Array(512), LOG = new Array(256);
+  for (let i = 0, x = 1; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+  const mul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+  let gen = [1];
+  for (let i = 0; i < ecc; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    gen.forEach((g, j) => { next[j] ^= g; next[j + 1] ^= mul(g, EXP[i]); });
+    gen = next;
+  }
+  const rs = (blk) => {
+    const rem = new Array(ecc).fill(0);
+    blk.forEach((b) => {
+      const f = b ^ rem[0];
+      rem.shift(); rem.push(0);
+      for (let i = 0; i < ecc; i++) rem[i] ^= mul(gen[i + 1], f);
+    });
+    return rem;
+  };
+  const per = cap / blocks;
+  const dBlocks = [], eBlocks = [];
+  for (let b = 0; b < blocks; b++) { const d = data.slice(b * per, (b + 1) * per); dBlocks.push(d); eBlocks.push(rs(d)); }
+  const seq = [];
+  for (let i = 0; i < per; i++) dBlocks.forEach((d) => seq.push(d[i]));
+  for (let i = 0; i < ecc; i++) eBlocks.forEach((e) => seq.push(e[i]));
+  const stream = [];
+  seq.forEach((b) => put2(b));
+  function put2(b) { for (let i = 7; i >= 0; i--) stream.push((b >>> i) & 1); }
+  // --- matrix
+  const n = 17 + ver * 4;
+  const M = Array.from({ length: n }, () => new Array(n).fill(0));
+  const F = Array.from({ length: n }, () => new Array(n).fill(false)); // function modules
+  const set = (r, c, v) => { if (r >= 0 && r < n && c >= 0 && c < n) { M[r][c] = v ? 1 : 0; F[r][c] = true; } };
+  const finder = (r0, c0) => {
+    for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+      const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+      set(r0 + r, c0 + c, inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)));
+    }
+  };
+  finder(0, 0); finder(0, n - 7); finder(n - 7, 0);
+  for (let i = 8; i < n - 8; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  if (ver >= 2) {
+    const p = [6, 4 * ver + 10];
+    p.forEach((r) => p.forEach((c) => {
+      if ((r === 6 && c === 6) || (r === 6 && c === p[1] && false)) return;
+      if (F[r][c] && !(r === p[1] && c === p[1])) return; // overlaps a finder
+      for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) set(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+    }));
+  }
+  set(n - 8, 8, 1); // dark module
+  for (let i = 0; i < 9; i++) { if (!F[8][i]) set(8, i, 0); if (!F[i][8]) set(i, 8, 0); }
+  for (let i = 0; i < 8; i++) { if (!F[8][n - 1 - i]) set(8, n - 1 - i, 0); if (!F[n - 1 - i][8]) set(n - 1 - i, 8, 0); }
+  // data placement (zig-zag)
+  const cells = [];
+  for (let c = n - 1, up = true; c > 0; c -= 2, up = !up) {
+    if (c === 6) c--;
+    for (let i = 0; i < n; i++) { const r = up ? n - 1 - i : i; for (let k = 0; k < 2; k++) if (!F[r][c - k]) cells.push([r, c - k]); }
+  }
+  const masks = [
+    (r, c) => (r + c) % 2 === 0, (r) => r % 2 === 0, (r, c) => c % 3 === 0, (r, c) => (r + c) % 3 === 0,
+    (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0, (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+    (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0, (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+  ];
+  const build = (mask) => {
+    const G = M.map((row) => row.slice());
+    cells.forEach(([r, c], i) => { const bit = i < stream.length ? stream[i] : 0; G[r][c] = bit ^ (masks[mask](r, c) ? 1 : 0); });
+    // format info (ECC L = 01)
+    let fmt = (1 << 3) | mask, rem = fmt;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    fmt = (((1 << 3) | mask) << 10 | (rem & 0x3ff)) ^ 0x5412;
+    const bit = (i) => (fmt >>> i) & 1;
+    for (let i = 0; i <= 5; i++) G[i][8] = bit(i);
+    G[7][8] = bit(6); G[8][8] = bit(7); G[8][7] = bit(8);
+    for (let i = 9; i < 15; i++) G[8][14 - i] = bit(i);
+    for (let i = 0; i < 8; i++) G[8][n - 1 - i] = bit(i);
+    for (let i = 8; i < 15; i++) G[n - 15 + i][8] = bit(i);
+    G[n - 8][8] = 1;
+    return G;
+  };
+  const penalty = (G) => {
+    let p = 0;
+    for (let pass = 0; pass < 2; pass++) for (let a = 0; a < n; a++) {
+      let run = 1;
+      for (let b = 1; b < n; b++) {
+        const cur = pass ? G[b][a] : G[a][b], prev = pass ? G[b - 1][a] : G[a][b - 1];
+        if (cur === prev) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1;
+      }
+    }
+    for (let r = 0; r < n - 1; r++) for (let c = 0; c < n - 1; c++) if (G[r][c] === G[r][c + 1] && G[r][c] === G[r + 1][c] && G[r][c] === G[r + 1][c + 1]) p += 3;
+    let dark = 0; G.forEach((row) => row.forEach((v) => (dark += v)));
+    p += Math.floor(Math.abs((dark * 100) / (n * n) - 50) / 5) * 10;
+    return p;
+  };
+  let best = null, bestP = Infinity;
+  for (let m = 0; m < 8; m++) { const G = build(m); const p = penalty(G); if (p < bestP) { bestP = p; best = G; } }
+  return best;
+}
+// Draws the QR code as one crisp SVG path (no image, no external service: the address never leaves the page).
+function QrSvg({ value, size = 168 }) {
+  const m = useMemo(() => (value ? makeQr(value) : null), [value]);
+  if (!m) return null;
+  const n = m.length;
+  let d = '';
+  m.forEach((row, r) =>
+    row.forEach((v, c) => {
+      if (v) d += `M${c + 4} ${r + 4}h1v1h-1z`;
+    })
+  );
+  return (
+    <svg viewBox={`0 0 ${n + 8} ${n + 8}`} width={size} height={size} role="img" aria-label="QR code of the deposit address" shapeRendering="crispEdges" className="bg-white rounded-xl border border-slate-200">
+      <rect width={n + 8} height={n + 8} fill="#fff" />
+      <path d={d} fill="#0f172a" />
+    </svg>
+  );
+}
+const DEPOSIT_METHOD_WALLET = { 'USDT (TRC-20)': 'usdt-trc20', 'USDT (ERC-20)': 'usdt-erc20', 'Ethereum (ETH)': 'eth-erc20', 'Bitcoin (BTC)': 'btc' };
 function CashRequests({ items }) {
   if (!items || items.length === 0) return null;
   const meta = {
@@ -987,6 +1130,41 @@ export default function TradingDashboard() {
   }, []);
   // Margin shown on the order ticket is the server's own calculation for this instrument and size.
   const [marginQuote, setMarginQuote] = useState(null);
+  const [stopOutLevel, setStopOutLevel] = useState(null);
+  // Favourite instruments (kept in this browser)
+  const [favs, setFavs] = useState(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('meridian_favourites') || '[]');
+      return Array.isArray(v) ? v.filter((k) => typeof k === 'string') : [];
+    } catch (e) {
+      return [];
+    }
+  });
+  const toggleFav = (symbol) =>
+    setFavs((prev) => {
+      const next = prev.includes(symbol) ? prev.filter((k) => k !== symbol) : [...prev, symbol];
+      try {
+        localStorage.setItem('meridian_favourites', JSON.stringify(next));
+      } catch (e) {
+        /* storage unavailable: favourites last for this visit only */
+      }
+      return next;
+    });
+  // Edit stop loss / take profit of an open position
+  const [editPos, setEditPos] = useState(null); // { id, symbol, type, sl, tp }
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState('');
+  // Deposit page steps: 1 method, 2 address, 3 amount, 4 submitted
+  const [depStep, setDepStep] = useState(1);
+  // Header height, so the mobile account bar can stick right under it
+  const headerRef = useRef(null);
+  const [headerH, setHeaderH] = useState(57);
+  useEffect(() => {
+    const measure = () => headerRef.current && setHeaderH(headerRef.current.offsetHeight);
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
   useEffect(() => {
     const vol = parseFloat(orderVolume);
     if (!(vol > 0)) {
@@ -996,7 +1174,11 @@ export default function TradingDashboard() {
     let alive = true;
     const load = () =>
       apiCall('GET', `/api/trade/margin?symbol=${encodeURIComponent(selectedAssetKey)}&volume=${vol}`)
-        .then((d) => alive && setMarginQuote(d.available ? d.margin : null))
+        .then((d) => {
+          if (!alive) return;
+          setMarginQuote(d.available ? d.margin : null);
+          if (Number.isFinite(d.stopOut)) setStopOutLevel(d.stopOut);
+        })
         .catch(() => alive && setMarginQuote(null));
     const t = setTimeout(load, 250);
     const iv = setInterval(load, 3000);
@@ -1086,7 +1268,14 @@ export default function TradingDashboard() {
         ? 'Market closed or quote stale.'
         : '';
   const activeCryptoConfig = { ...REGIONAL_CRYPTO_CONFIG[selectedCountry], walletAddress: depositAddrs.regional[selectedCountry] || '' };
+  const depWalletId = DEPOSIT_METHOD_WALLET[selectedDepositMethod];
+  const depWallet = CRYPTO_WALLETS.find((w) => w.id === depWalletId);
+  const depAddress = depWallet ? depositAddrs.wallets[depWallet.id] || '' : activeCryptoConfig.walletAddress;
+  const depNetwork = depWallet ? depWallet.network : activeCryptoConfig.network;
+  const depCurrency = depWallet ? depWallet.currency : activeCryptoConfig.currency;
+  const lastDeposit = txList.filter((t) => t.type === 'DEPOSIT').sort((x, y) => (Number(y.id) || 0) - (Number(x.id) || 0))[0];
   const goTo = (key) => {
+    if (key === 'deposit') setDepStep(1);
     setActiveTab(key);
     setAccountMenuOpen(false);
   };
@@ -1125,6 +1314,31 @@ export default function TradingDashboard() {
       setTradeBusy(false);
     }
   };
+  const handleModifyPosition = async (e) => {
+    e.preventDefault();
+    if (!editPos || editBusy) return;
+    const { token, clientId } = sessionRef.current;
+    if (!clientId) {
+      setEditError('Please sign in again.');
+      return;
+    }
+    setEditBusy(true);
+    setEditError('');
+    try {
+      const data = await apiCall('POST', '/api/trade/modify', {
+        token,
+        body: { clientId, positionId: editPos.id, sl: parseFloat(editPos.sl) || 0, tp: parseFloat(editPos.tp) || 0 },
+      });
+      const updated = toPosition(data.position);
+      setPositionsState((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+      setEditPos(null);
+      showToast(`Stop loss / take profit updated on ${updated.symbol} #${updated.id}`);
+    } catch (err) {
+      setEditError(err.message || 'Could not update the position.');
+    } finally {
+      setEditBusy(false);
+    }
+  };
   const handleClosePosition = async (posId) => {
     if (closingId) return;
     const targetPos = openPositions.find((p) => p.id === posId); // carries live PnL
@@ -1153,8 +1367,9 @@ export default function TradingDashboard() {
     navigate('/');
   };
   const handleCopyAddress = (addr, id = null) => {
-    if (!(addr || activeCryptoConfig.walletAddress)) return;
-    navigator.clipboard.writeText(addr || activeCryptoConfig.walletAddress);
+    const text = addr === undefined ? activeCryptoConfig.walletAddress : addr;
+    if (!text) return;
+    navigator.clipboard.writeText(text);
     if (id) {
       setCopiedWalletId(id);
       setTimeout(() => setCopiedWalletId(null), 2000);
@@ -1191,6 +1406,9 @@ export default function TradingDashboard() {
   useEffect(() => {
     setCashError('');
   }, [isDepositOpen, isWithdrawOpen, activeTab]);
+  useEffect(() => {
+    if (activeTab === 'deposit') setDepStep(1);
+  }, [activeTab]);
   const handleDepositSubmit = (e) => {
     e.preventDefault();
     const amt = parseFloat(depositAmountUsdt) || 0;
@@ -1198,6 +1416,7 @@ export default function TradingDashboard() {
     submitCashRequest('/api/cashier/deposit', { type: 'DEPOSIT', amount: amt, method: selectedDepositMethod }, `Deposit request of ${fmtUSD(amt)} submitted. It will be credited once our team confirms your payment.`, () => {
       setIsDepositOpen(false);
       setDepositAmountUsdt('');
+      setDepStep(4);
     });
   };
   const handleWithdrawSubmit = (e) => {
@@ -1274,10 +1493,14 @@ export default function TradingDashboard() {
       setPwBusy(false);
     }
   };
-  const filteredAssets = Object.keys(MULTI_ASSET_REGISTRY).filter((key) => {
-    if (assetCategoryFilter === 'ALL') return true;
-    return MULTI_ASSET_REGISTRY[key].category.toUpperCase() === assetCategoryFilter.toUpperCase();
-  });
+  const filteredAssets = Object.keys(MULTI_ASSET_REGISTRY)
+    .filter((key) => {
+      if (assetCategoryFilter === 'ALL') return true;
+      if (assetCategoryFilter === 'FAVS') return favs.includes(key);
+      return MULTI_ASSET_REGISTRY[key].category.toUpperCase() === assetCategoryFilter.toUpperCase();
+    })
+    // favourites float to the top of the full list
+    .sort((a, b) => (assetCategoryFilter === 'ALL' ? Number(favs.includes(b)) - Number(favs.includes(a)) : 0));
   const visibleAssets = useMemo(() => {
     const q = assetSearch.trim().toLowerCase();
     if (!q) return filteredAssets;
@@ -1357,11 +1580,199 @@ export default function TradingDashboard() {
       </div>
     </div>
   );
+  const tradeBarOn = activeTab === 'order' || activeTab === 'charts';
+  const orderTicket = (
+              <div className="td-panel rounded-2xl p-5">
+                <PanelTitle
+                  icon={Zap}
+                  right={
+                    <span className="td-num text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 rounded font-semibold">
+                      Market Instant
+                    </span>
+                  }
+                >
+                  Order Ticket
+                </PanelTitle>
+                <div className="mb-5 grid grid-cols-2 gap-2.5">
+                  <div className="td-inset rounded-xl p-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-rose-600 mb-1">Sell / Bid</div>
+                    <PriceTick value={activeBid} digits={activeAsset.digits} className="text-base font-bold text-slate-900" />
+                  </div>
+                  <div className="td-inset rounded-xl p-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700 mb-1">Buy / Ask</div>
+                    <PriceTick value={activeAsk} digits={activeAsset.digits} className="text-base font-bold text-slate-900" />
+                  </div>
+                  <div className="col-span-2 flex items-center justify-between td-inset rounded-xl px-3 py-2 text-xs td-num">
+                    <span className="text-slate-500">Spread</span>
+                    <span className="text-amber-700 font-bold">{formatSpread(activeAsset, activeQuote)}</span>
+                  </div>
+                  {!canTrade && (
+                    <div className="col-span-2 flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold bg-amber-50 border border-amber-200 text-amber-800">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{tradeBlockReason} Trading is paused until a live price arrives.</span>
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-4">
+                  <div>
+                    <label className={LABEL}>Trade Volume (Lots)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      inputMode="decimal"
+                      value={orderVolume}
+                      onChange={(e) => setOrderVolume(e.target.value)}
+                      className={`${FIELD} td-num`}
+                    />
+                    <div className="flex gap-1.5 mt-2">
+                      {['0.01', '0.10', '1.00', '5.00'].map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setOrderVolume(v)}
+                          className={`td-num flex-1 py-2 rounded-lg border text-[11px] font-bold transition ${
+                            orderVolume === v
+                              ? 'bg-blue-600 border-blue-600 text-white'
+                              : 'bg-white border-slate-200 text-slate-600 hover:text-blue-700 hover:border-blue-300'
+                          }`}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className={LABEL}>Stop Loss (SL)</label>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        placeholder="Optional"
+                        value={stopLoss}
+                        onChange={(e) => setStopLoss(e.target.value)}
+                        className={`${FIELD} td-num`}
+                      />
+                    </div>
+                    <div>
+                      <label className={LABEL}>Take Profit (TP)</label>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        placeholder="Optional"
+                        value={takeProfit}
+                        onChange={(e) => setTakeProfit(e.target.value)}
+                        className={`${FIELD} td-num`}
+                      />
+                    </div>
+                  </div>
+                  <div className="td-inset rounded-xl p-3.5 space-y-2.5 text-xs td-num text-slate-600">
+                    <div className="flex justify-between">
+                      <span>Margin Required:</span>
+                      <span className="text-slate-900 font-bold">{marginQuote === null ? '—' : `${fmtUSD(marginQuote)} USD`}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Free Margin:</span>
+                      <span className="text-slate-900 font-bold">{fmtUSD(freeMargin)} USD</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Free Margin After Order:</span>
+                      <span className={`font-bold ${marginQuote !== null && freeMargin - marginQuote < 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+                        {marginQuote === null ? '—' : `${fmtUSD(freeMargin - marginQuote)} USD`}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Margin Level:</span>
+                      <span className="text-slate-900 font-bold">{marginUsed > 0 ? `${marginLevel.toFixed(2)}%` : '—'}</span>
+                    </div>
+                    <div className="flex justify-between" title="If the margin level falls to this value, your worst losing position is closed automatically.">
+                      <span>Stop-Out Level:</span>
+                      <span className="text-amber-700 font-bold">{stopOutLevel === null ? '—' : stopOutLevel > 0 ? `${stopOutLevel}%` : 'Off'}</span>
+                    </div>
+                    {marginQuote !== null && freeMargin - marginQuote < 0 && (
+                      <div className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                        Not enough free margin for this order. Reduce the lot size or add funds.
+                      </div>
+                    )}
+                    <div className="flex justify-between">
+                      <span>Execution Speed:</span>
+                      <span className="text-emerald-700 font-bold">&lt; 10ms</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Instrument:</span>
+                      <span className="text-blue-700 font-bold">{activeAsset.category}</span>
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-3 pt-5 mt-5 border-t border-slate-200">
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      onClick={() => handleExecuteTrade('BUY')}
+                      disabled={!canTrade || tradeBusy}
+                      className="td-buy py-4 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-600/20 flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <span>BUY / LONG</span>
+                      <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeAsk, activeAsset.digits)}</span>
+                    </button>
+                    <button
+                      onClick={() => handleExecuteTrade('SELL')}
+                      disabled={!canTrade || tradeBusy}
+                      className="td-sell py-4 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-rose-600/20 flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <span>SELL / SHORT</span>
+                      <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeBid, activeAsset.digits)}</span>
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-center text-slate-500 td-num">Direct Market Access (DMA) Execution</div>
+                </div>
+              </div>
+  );
+  const miniPositions = (
+    <div className="td-panel rounded-2xl p-4">
+      <PanelTitle icon={Layers}>Open Positions ({openPositions.length})</PanelTitle>
+      {openPositions.length === 0 ? (
+        <div className="text-xs text-slate-500 py-3 text-center">No active positions open</div>
+      ) : (
+        <div className="space-y-2 max-h-[300px] overflow-y-auto td-scroll">
+          {openPositions.slice(0, 8).map((pos) => (
+            <div key={pos.id} className="td-inset rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs td-num">
+              <div className="min-w-0">
+                <div className="font-bold text-slate-900 truncate">
+                  {pos.symbol}{' '}
+                  <span className={pos.type === 'BUY' ? 'text-emerald-700' : 'text-rose-600'}>{pos.type}</span>{' '}
+                  <span className="text-slate-500 font-medium">{pos.volume}</span>
+                </div>
+                <div className={`font-bold ${pnlColor(pos.pnl)}`}>{fmtPnl(pos.pnl)}</div>
+              </div>
+              <div className="flex gap-1.5 shrink-0">
+                <button
+                  onClick={() => openEdit(pos)}
+                  className="px-2 py-1 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-[11px] font-bold"
+                >
+                  SL/TP
+                </button>
+                <button
+                  onClick={() => handleClosePosition(pos.id)}
+                  disabled={closingId === pos.id}
+                  className="disabled:opacity-50 px-2 py-1 bg-white hover:bg-rose-600 hover:text-white border border-rose-300 text-rose-600 rounded-lg text-[11px] font-bold transition"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+  const openEdit = (pos) => {
+    setEditError('');
+    setEditPos({ id: pos.id, symbol: pos.symbol, type: pos.type, sl: pos.sl ? String(pos.sl) : '', tp: pos.tp ? String(pos.tp) : '' });
+  };
   return (
     <div className="td-root w-full min-h-screen flex flex-col selection:bg-blue-600 selection:text-white">
       <TerminalStyles />
       {/* HEADER / TOP NAVIGATION BAR */}
-      <header className="bg-white/90 border-b border-slate-200 px-4 sm:px-6 py-3 flex justify-between items-center gap-3 sticky top-0 z-40 backdrop-blur-xl">
+      <header ref={headerRef} className="bg-white/90 border-b border-slate-200 px-4 sm:px-6 py-3 flex justify-between items-center gap-3 sticky top-0 z-40 backdrop-blur-xl">
         <div className="flex items-center gap-5 min-w-0">
           <div className="flex items-center gap-3 cursor-pointer group shrink-0" onClick={() => navigate('/')}>
             <div className="relative p-2 bg-blue-50 border border-blue-200 rounded-xl group-hover:border-blue-400 transition">
@@ -1495,6 +1906,25 @@ export default function TradingDashboard() {
           </div>
         </div>
       </header>
+      {/* ACCOUNT BAR (mobile): balance, equity and free margin stay in view on every page */}
+      <div
+        className="md:hidden sticky z-30 bg-white/95 backdrop-blur-xl border-b border-slate-200 px-4 py-1.5 grid grid-cols-3 gap-2 td-num text-[11px]"
+        style={{ top: headerH }}
+        aria-label="Account summary"
+      >
+        <div>
+          <div className="text-slate-500 leading-none">Balance</div>
+          <div className="font-bold text-slate-900 truncate">{fmtUSD(balanceUSD)}</div>
+        </div>
+        <div>
+          <div className="text-slate-500 leading-none">Equity</div>
+          <div className="font-bold text-blue-700 truncate">{fmtUSD(equityUSD)}</div>
+        </div>
+        <div>
+          <div className="text-slate-500 leading-none">Free margin</div>
+          <div className="font-bold text-emerald-700 truncate">{fmtUSD(freeMargin)}</div>
+        </div>
+      </div>
       {/* LIVE TICKER STRIP */}
       <div className="bg-white border-b border-slate-200 py-2 td-fade-x overflow-hidden">
         <div className="td-marquee gap-7 pr-7">
@@ -1523,7 +1953,7 @@ export default function TradingDashboard() {
         </div>
       </div>
       {/* MAIN CONTAINER */}
-      <main className="flex-1 p-4 sm:p-6 pb-28 md:pb-8 w-full max-w-none">
+      <main className={`flex-1 p-4 sm:p-6 ${tradeBarOn ? 'pb-44' : 'pb-28'} md:pb-8 w-full max-w-none`}>
         {/* ======================= VIEW 1: ASSETS ======================= */}
         {activeTab === 'assets' && (
           <div className="space-y-4 td-enter">
@@ -1566,6 +1996,15 @@ export default function TradingDashboard() {
                   />
                 </div>
                 <div className="flex gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-[11px] font-bold overflow-x-auto td-scroll">
+                  <button
+                    onClick={() => setAssetCategoryFilter('FAVS')}
+                    className={`px-3 py-2 rounded-lg transition shrink-0 flex items-center gap-1 ${
+                      assetCategoryFilter === 'FAVS' ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30' : 'text-slate-600 hover:text-blue-700 hover:bg-white'
+                    }`}
+                    aria-label="Show favourites"
+                  >
+                    <Star className="w-3 h-3" /> FAVOURITES{favs.length > 0 ? ` (${favs.length})` : ''}
+                  </button>
                   {ASSET_CATEGORIES.map((cat) => (
                     <button
                       key={cat}
@@ -1583,7 +2022,9 @@ export default function TradingDashboard() {
               </div>
             </div>
             {visibleAssets.length === 0 && (
-              <div className="td-panel rounded-2xl text-center py-14 text-sm text-slate-500">No instruments match that search.</div>
+              <div className="td-panel rounded-2xl text-center py-14 text-sm text-slate-500">
+                {assetCategoryFilter === 'FAVS' && !assetSearch.trim() ? 'No favourites yet. Tap the star on any instrument to pin it here.' : 'No instruments match that search.'}
+              </div>
             )}
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {visibleAssets.map((symbol) => {
@@ -1615,6 +2056,18 @@ export default function TradingDashboard() {
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleFav(symbol);
+                            }}
+                            aria-label={favs.includes(symbol) ? `Remove ${symbol} from favourites` : `Add ${symbol} to favourites`}
+                            aria-pressed={favs.includes(symbol)}
+                            className="p-0.5 -ml-0.5 rounded hover:bg-amber-50 shrink-0"
+                          >
+                            <Star className={`w-4 h-4 ${favs.includes(symbol) ? 'fill-amber-400 text-amber-500' : 'text-slate-300 hover:text-amber-400'}`} />
+                          </button>
                           <span className="truncate">{symbol}</span>
                           <span className="td-num text-[10px] text-slate-500 font-medium bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 shrink-0">
                             {asset.category}
@@ -1677,7 +2130,7 @@ export default function TradingDashboard() {
         {activeTab === 'charts' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 td-enter">
             {/* Account summary */}
-            <div className="lg:col-span-3 space-y-3">
+            <div className="lg:col-span-3 xl:col-span-2 space-y-3">
               <div className="grid grid-cols-3 lg:grid-cols-1 gap-3">
                 {[
                   {
@@ -1704,13 +2157,13 @@ export default function TradingDashboard() {
               </div>
               <button
                 onClick={() => goTo('order')}
-                className={`${BTN_PRIMARY} w-full py-3.5 text-sm flex items-center justify-center gap-2`}
+                className={`${BTN_PRIMARY} xl:hidden w-full py-3.5 text-sm flex items-center justify-center gap-2`}
               >
                 <Zap className="w-4 h-4" /> Trade {selectedAssetKey}
               </button>
             </div>
             {/* Chart */}
-            <div className="lg:col-span-9">
+            <div className="lg:col-span-9 xl:col-span-7">
               <div className="td-panel rounded-2xl p-4 sm:p-5 h-[540px] sm:h-[600px] lg:h-[680px] flex flex-col relative overflow-hidden">
                 <div className="flex flex-wrap justify-between items-center gap-3 border-b border-slate-200 pb-3">
                   <div className="flex items-center gap-3 min-w-0">
@@ -1778,6 +2231,11 @@ export default function TradingDashboard() {
                 </div>
               </div>
             </div>
+            {/* Order ticket + positions beside the chart (wide screens) */}
+            <div className="hidden xl:block xl:col-span-3 space-y-4">
+              {orderTicket}
+              {miniPositions}
+            </div>
           </div>
         )}
         {/* ================= VIEW 3: ORDER EXECUTION ================= */}
@@ -1786,126 +2244,7 @@ export default function TradingDashboard() {
             {activeAssetBar}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               {/* Trade ticket */}
-              <div className="lg:col-span-5 xl:col-span-4 td-panel rounded-2xl p-5">
-                <PanelTitle
-                  icon={Zap}
-                  right={
-                    <span className="td-num text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5 rounded font-semibold">
-                      Market Instant
-                    </span>
-                  }
-                >
-                  Order Ticket
-                </PanelTitle>
-                <div className="mb-5 grid grid-cols-2 gap-2.5">
-                  <div className="td-inset rounded-xl p-3">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-rose-600 mb-1">Sell / Bid</div>
-                    <PriceTick value={activeBid} digits={activeAsset.digits} className="text-base font-bold text-slate-900" />
-                  </div>
-                  <div className="td-inset rounded-xl p-3">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700 mb-1">Buy / Ask</div>
-                    <PriceTick value={activeAsk} digits={activeAsset.digits} className="text-base font-bold text-slate-900" />
-                  </div>
-                  <div className="col-span-2 flex items-center justify-between td-inset rounded-xl px-3 py-2 text-xs td-num">
-                    <span className="text-slate-500">Spread</span>
-                    <span className="text-amber-700 font-bold">{formatSpread(activeAsset, activeQuote)}</span>
-                  </div>
-                  {!canTrade && (
-                    <div className="col-span-2 flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold bg-amber-50 border border-amber-200 text-amber-800">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>{tradeBlockReason} Trading is paused until a live price arrives.</span>
-                    </div>
-                  )}
-                </div>
-                <div className="space-y-4">
-                  <div>
-                    <label className={LABEL}>Trade Volume (Lots)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      inputMode="decimal"
-                      value={orderVolume}
-                      onChange={(e) => setOrderVolume(e.target.value)}
-                      className={`${FIELD} td-num`}
-                    />
-                    <div className="flex gap-1.5 mt-2">
-                      {['0.01', '0.10', '1.00', '5.00'].map((v) => (
-                        <button
-                          key={v}
-                          type="button"
-                          onClick={() => setOrderVolume(v)}
-                          className={`td-num flex-1 py-2 rounded-lg border text-[11px] font-bold transition ${
-                            orderVolume === v
-                              ? 'bg-blue-600 border-blue-600 text-white'
-                              : 'bg-white border-slate-200 text-slate-600 hover:text-blue-700 hover:border-blue-300'
-                          }`}
-                        >
-                          {v}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className={LABEL}>Stop Loss (SL)</label>
-                      <input
-                        type="number"
-                        inputMode="decimal"
-                        placeholder="Optional"
-                        value={stopLoss}
-                        onChange={(e) => setStopLoss(e.target.value)}
-                        className={`${FIELD} td-num`}
-                      />
-                    </div>
-                    <div>
-                      <label className={LABEL}>Take Profit (TP)</label>
-                      <input
-                        type="number"
-                        inputMode="decimal"
-                        placeholder="Optional"
-                        value={takeProfit}
-                        onChange={(e) => setTakeProfit(e.target.value)}
-                        className={`${FIELD} td-num`}
-                      />
-                    </div>
-                  </div>
-                  <div className="td-inset rounded-xl p-3.5 space-y-2.5 text-xs td-num text-slate-600">
-                    <div className="flex justify-between">
-                      <span>Margin Required:</span>
-                      <span className="text-slate-900 font-bold">{marginQuote === null ? '—' : `${fmtUSD(marginQuote)} USD`}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Execution Speed:</span>
-                      <span className="text-emerald-700 font-bold">&lt; 10ms</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Instrument:</span>
-                      <span className="text-blue-700 font-bold">{activeAsset.category}</span>
-                    </div>
-                  </div>
-                </div>
-                <div className="space-y-3 pt-5 mt-5 border-t border-slate-200">
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      onClick={() => handleExecuteTrade('BUY')}
-                      disabled={!canTrade || tradeBusy}
-                      className="td-buy py-4 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-600/20 flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <span>BUY / LONG</span>
-                      <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeAsk, activeAsset.digits)}</span>
-                    </button>
-                    <button
-                      onClick={() => handleExecuteTrade('SELL')}
-                      disabled={!canTrade || tradeBusy}
-                      className="td-sell py-4 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-rose-600/20 flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <span>SELL / SHORT</span>
-                      <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeBid, activeAsset.digits)}</span>
-                    </button>
-                  </div>
-                  <div className="text-[11px] text-center text-slate-500 td-num">Direct Market Access (DMA) Execution</div>
-                </div>
-              </div>
+              <div className="lg:col-span-5 xl:col-span-4">{orderTicket}</div>
               {/* Open positions */}
               <div className="lg:col-span-7 xl:col-span-8 td-panel rounded-2xl p-5">
                 <PanelTitle
@@ -1970,8 +2309,24 @@ export default function TradingDashboard() {
                               </div>
                             </div>
                           </div>
+                          <div className="grid grid-cols-2 gap-2 mt-3 td-num text-[11px]">
+                            <div>
+                              <div className="text-slate-500">Stop Loss</div>
+                              <div className="text-slate-800 font-semibold">{pos.sl ? fmtPrice(pos.sl, MULTI_ASSET_REGISTRY[pos.symbol]?.digits ?? 5) : '—'}</div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Take Profit</div>
+                              <div className="text-slate-800 font-semibold">{pos.tp ? fmtPrice(pos.tp, MULTI_ASSET_REGISTRY[pos.symbol]?.digits ?? 5) : '—'}</div>
+                            </div>
+                          </div>
                           <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-200">
                             <span className="td-num text-[11px] text-slate-500">#{pos.id}</span>
+                            <button
+                              onClick={() => openEdit(pos)}
+                              className="ml-auto mr-2 px-3 py-1.5 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition"
+                            >
+                              Edit SL/TP
+                            </button>
                             <button
                               onClick={() => handleClosePosition(pos.id)}
                               disabled={closingId === pos.id}
@@ -1985,7 +2340,7 @@ export default function TradingDashboard() {
                     </div>
                     {/* Desktop: table */}
                     <div className="hidden md:block overflow-x-auto td-scroll">
-                      <table className="w-full min-w-[640px] text-left text-xs td-num">
+                      <table className="w-full min-w-[760px] text-left text-xs td-num">
                         <thead>
                           <tr className="border-b border-slate-200 text-slate-500 text-[11px] uppercase tracking-wide">
                             <th className="pb-2.5 font-semibold">Order ID</th>
@@ -1994,6 +2349,8 @@ export default function TradingDashboard() {
                             <th className="pb-2.5 font-semibold">Volume</th>
                             <th className="pb-2.5 font-semibold">Open Price</th>
                             <th className="pb-2.5 font-semibold">Current</th>
+                            <th className="pb-2.5 font-semibold">SL</th>
+                            <th className="pb-2.5 font-semibold">TP</th>
                             <th className="pb-2.5 font-semibold">PnL ($)</th>
                             <th className="pb-2.5 font-semibold text-right">Action</th>
                           </tr>
@@ -2027,8 +2384,16 @@ export default function TradingDashboard() {
                               <td className="py-3 text-slate-700">
                                 {fmtPrice(pos.currentPrice, MULTI_ASSET_REGISTRY[pos.symbol]?.digits ?? 5)}
                               </td>
+                              <td className="py-3 text-slate-700">{pos.sl ? fmtPrice(pos.sl, MULTI_ASSET_REGISTRY[pos.symbol]?.digits ?? 5) : '—'}</td>
+                              <td className="py-3 text-slate-700">{pos.tp ? fmtPrice(pos.tp, MULTI_ASSET_REGISTRY[pos.symbol]?.digits ?? 5) : '—'}</td>
                               <td className={`py-3 font-bold ${pnlColor(pos.pnl)}`}>{fmtPnl(pos.pnl)}</td>
-                              <td className="py-3 text-right">
+                              <td className="py-3 text-right whitespace-nowrap">
+                                <button
+                                  onClick={() => openEdit(pos)}
+                                  className="mr-1.5 px-2.5 py-1 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-[11px] font-bold transition"
+                                >
+                                  Edit SL/TP
+                                </button>
                                 <button
                                   onClick={() => handleClosePosition(pos.id)}
                                   disabled={closingId === pos.id}
@@ -2072,6 +2437,28 @@ export default function TradingDashboard() {
                   Zero Processing Fees
                 </span>
               </div>
+              {/* Step indicator */}
+              <ol className="flex items-center gap-2 text-[11px] font-bold" aria-label="Deposit steps">
+                {['Method', 'Address', 'Amount', 'Done'].map((label, i) => {
+                  const n = i + 1;
+                  const state = depStep === n ? 'now' : depStep > n ? 'past' : 'next';
+                  return (
+                    <li key={label} className="flex items-center gap-2 flex-1 last:flex-none" aria-current={state === 'now' ? 'step' : undefined}>
+                      <span
+                        className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 border ${
+                          state === 'now' ? 'bg-blue-600 border-blue-600 text-white' : state === 'past' ? 'bg-emerald-50 border-emerald-300 text-emerald-700' : 'bg-white border-slate-200 text-slate-400'
+                        }`}
+                      >
+                        {state === 'past' ? <Check className="w-3.5 h-3.5" /> : n}
+                      </span>
+                      <span className={`hidden sm:inline ${state === 'now' ? 'text-slate-900' : 'text-slate-400'}`}>{label}</span>
+                      {n < 4 && <span className={`h-px flex-1 ${depStep > n ? 'bg-emerald-300' : 'bg-slate-200'}`} />}
+                    </li>
+                  );
+                })}
+              </ol>
+              {depStep === 1 && (
+                <div className="space-y-6">
               <div className="td-inset p-4 rounded-2xl space-y-2">
                 <div className="text-[11px] text-slate-500 td-num uppercase tracking-wide font-semibold">Selected Regional Gateway</div>
                 <div className="text-sm font-bold text-slate-900 flex justify-between items-center gap-2">
@@ -2100,28 +2487,62 @@ export default function TradingDashboard() {
                   ))}
                 </div>
               </div>
-              <div className="space-y-1.5">
-                <label className={LABEL}>Deposit Address ({activeCryptoConfig.network})</label>
-                <div className="td-inset rounded-xl p-3.5 flex items-center justify-between gap-2 td-num text-xs">
-                  <span className="text-blue-700 font-bold break-all">{activeCryptoConfig.walletAddress || 'Loading address…'}</span>
-                  <button
-                    onClick={() => handleCopyAddress()}
-                    className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shrink-0"
-                  >
-                    {copied ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                        <span className="text-emerald-700">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy</span>
-                      </>
-                    )}
+                  <button type="button" onClick={() => setDepStep(2)} className={`${BTN_PRIMARY} w-full py-3.5 text-sm`}>
+                    Continue
                   </button>
                 </div>
-              </div>
+              )}
+              {depStep === 2 && (
+                <div className="space-y-5">
+                  <div className="td-inset p-4 rounded-2xl flex justify-between items-center gap-2 text-sm font-bold text-slate-900">
+                    <span>{selectedDepositMethod}</span>
+                    <span className="text-blue-700 td-num text-xs">{depNetwork}</span>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-center gap-5">
+                    <QrSvg value={depAddress} />
+                    <div className="space-y-1.5 w-full min-w-0">
+                      <label className={LABEL}>Deposit Address ({depNetwork})</label>
+                      <div className="td-inset rounded-xl p-3.5 flex items-center justify-between gap-2 td-num text-xs">
+                        <span className="text-blue-700 font-bold break-all">{depAddress || 'Loading address…'}</span>
+                        <button
+                          onClick={() => handleCopyAddress(depAddress)}
+                          className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shrink-0"
+                        >
+                          {copied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span className="text-emerald-700">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs font-semibold bg-amber-50 border border-amber-200 text-amber-800">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>Send only {depCurrency} on the {depNetwork} network to this address. Funds sent on another network or in another coin may be lost for good.</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <button type="button" onClick={() => setDepStep(1)} className={`${BTN_GHOST} py-3.5 text-sm`}>
+                      Back
+                    </button>
+                    <button type="button" onClick={() => setDepStep(3)} disabled={!depAddress} className={`${BTN_PRIMARY} py-3.5 text-sm disabled:opacity-60`}>
+                      I have sent it, continue
+                    </button>
+                  </div>
+                </div>
+              )}
+              {depStep === 3 && (
+                <div className="space-y-2">
+                  <div className="td-inset p-3 rounded-xl flex justify-between items-center gap-2 text-xs td-num">
+                    <span className="text-slate-500">Paying with</span>
+                    <span className="font-bold text-slate-900">{selectedDepositMethod}</span>
+                  </div>
               <form onSubmit={handleDepositSubmit} className="space-y-4 pt-2">
                 <div>
                   <label className={LABEL}>Deposit Amount (USD)</label>
@@ -2156,7 +2577,29 @@ export default function TradingDashboard() {
                 <button type="submit" disabled={cashBusy} className={`${BTN_PRIMARY} w-full py-4 text-sm mt-2 disabled:opacity-60 disabled:cursor-not-allowed`}>
                   {cashBusy ? 'Submitting…' : 'Submit Deposit Request'}
                 </button>
+                <button type="button" onClick={() => setDepStep(2)} className="w-full text-xs font-bold text-slate-500 hover:text-blue-700 py-1">
+                  ← Back to address
+                </button>
               </form>
+                </div>
+              )}
+              {depStep === 4 && (
+                <div className="text-center space-y-4 py-2">
+                  <div className="mx-auto w-14 h-14 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                    <CheckCircle2 className="w-7 h-7 text-emerald-600" />
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-slate-900">Deposit request submitted</div>
+                    <p className="text-sm text-slate-500 mt-1">
+                      {lastDeposit ? `${fmtUSD(lastDeposit.amount)} via ${lastDeposit.method || selectedDepositMethod}. ` : ''}
+                      Status: <span className="font-bold text-amber-700">pending confirmation</span>. Our team will credit your balance once the payment is confirmed. You will get a notification here.
+                    </p>
+                  </div>
+                  <button type="button" onClick={() => setDepStep(1)} className={`${BTN_PRIMARY} w-full py-3.5 text-sm`}>
+                    Make another deposit
+                  </button>
+                </div>
+              )}
             </div>
             <CashRequests items={txList} />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-2xl mx-auto">
@@ -2401,6 +2844,37 @@ export default function TradingDashboard() {
         className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200 td-bottomnav shadow-[0_-8px_24px_-16px_rgba(30,64,175,0.35)]"
         aria-label="Primary"
       >
+        {tradeBarOn && (
+          <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-2 px-3 pt-2 pb-1.5 border-b border-slate-100">
+            <button
+              onClick={() => handleExecuteTrade('SELL')}
+              disabled={!canTrade || tradeBusy}
+              className="td-sell py-2.5 text-white font-extrabold text-xs rounded-xl flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
+              aria-label={`Sell ${selectedAssetKey}`}
+            >
+              <span>SELL</span>
+              <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeBid, activeAsset.digits)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => activeTab !== 'order' && goTo('order')}
+              className="td-num text-center px-2 text-[11px] text-slate-600 leading-tight"
+              aria-label="Order size"
+            >
+              <span className="block font-bold text-slate-900">{selectedAssetKey}</span>
+              <span className="block">{orderVolume || '0.10'} lots</span>
+            </button>
+            <button
+              onClick={() => handleExecuteTrade('BUY')}
+              disabled={!canTrade || tradeBusy}
+              className="td-buy py-2.5 text-white font-extrabold text-xs rounded-xl flex flex-col items-center leading-tight disabled:opacity-40 disabled:cursor-not-allowed"
+              aria-label={`Buy ${selectedAssetKey}`}
+            >
+              <span>BUY</span>
+              <span className="td-num text-[11px] font-bold opacity-90">{fmtPrice(activeAsk, activeAsset.digits)}</span>
+            </button>
+          </div>
+        )}
         <div className="grid grid-cols-3">
           {PRIMARY_TABS.map((item) => {
             const active = activeTab === item.key;
@@ -2449,6 +2923,42 @@ export default function TradingDashboard() {
             {pwError && <p className="text-xs font-semibold text-red-600" role="alert">{pwError}</p>}
             <button type="submit" disabled={pwBusy} className={`${BTN_PRIMARY} w-full py-3.5 text-sm disabled:opacity-60`}>
               {pwBusy ? 'Saving…' : 'Save new password'}
+            </button>
+          </form>
+        </div>
+      )}
+      {/* EDIT STOP LOSS / TAKE PROFIT */}
+      {editPos && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 z-[60]" role="dialog" aria-modal="true" aria-label="Edit stop loss and take profit">
+          <form onSubmit={handleModifyPosition} className="td-panel rounded-3xl max-w-sm w-full p-6 relative td-enter space-y-4">
+            <div className="flex justify-between items-center pb-3 border-b border-slate-200">
+              <h3 className="text-base font-bold text-slate-900">
+                Edit SL / TP · {editPos.symbol} <span className={editPos.type === 'BUY' ? 'text-emerald-700' : 'text-rose-600'}>{editPos.type}</span>
+              </h3>
+              <button type="button" onClick={() => setEditPos(null)} className="text-slate-500 hover:text-slate-900 p-1.5 rounded-xl hover:bg-slate-100" aria-label="Close">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={LABEL}>Stop Loss</label>
+                <input type="number" inputMode="decimal" step="any" placeholder="None" value={editPos.sl} onChange={(e) => setEditPos({ ...editPos, sl: e.target.value })} className={`${FIELD} td-num`} />
+              </div>
+              <div>
+                <label className={LABEL}>Take Profit</label>
+                <input type="number" inputMode="decimal" step="any" placeholder="None" value={editPos.tp} onChange={(e) => setEditPos({ ...editPos, tp: e.target.value })} className={`${FIELD} td-num`} />
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              {editPos.type === 'BUY' ? 'For a Buy, stop loss sits below the current price and take profit above it.' : 'For a Sell, stop loss sits above the current price and take profit below it.'} Leave a box empty to remove that level.
+            </p>
+            {editError && (
+              <p className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2" role="alert">
+                {editError}
+              </p>
+            )}
+            <button type="submit" disabled={editBusy} className={`${BTN_PRIMARY} w-full py-3 text-sm disabled:opacity-60`}>
+              {editBusy ? 'Saving…' : 'Save levels'}
             </button>
           </form>
         </div>
