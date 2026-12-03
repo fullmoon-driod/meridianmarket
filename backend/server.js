@@ -416,6 +416,19 @@ async function initDatabase() {
     await dbRun(`INSERT OR REPLACE INTO meta (key, value) VALUES ('default_agent_seeded', '1')`);
   }
 
+  // Agent alerts: what each agent's own clients do (view-only notifications; no foreign keys so they can never block a delete)
+  await dbRun(`CREATE TABLE IF NOT EXISTS agent_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id INTEGER NOT NULL,
+      client_id INTEGER,
+      client_name TEXT,
+      kind TEXT NOT NULL,
+      message TEXT NOT NULL,
+      details TEXT,
+      created_at TEXT NOT NULL
+    )`);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_agent_alerts_agent ON agent_alerts (agent_id, id)`).catch((e) => console.warn('[db] optional index skipped:', e.message));
+  await dbRun(`DELETE FROM agent_alerts WHERE created_at < ?`, [new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()]).catch(() => {});
   await ensureAdminAgent().catch((e) => console.error('[db] could not prepare the admin agent entry (continuing):', e));
 
   await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
@@ -434,7 +447,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r6-scoreboard-masking', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r7-agent-alerts', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -643,6 +656,45 @@ function emitToAdmins(payload) {
     if (ws.ctx && ws.ctx.kind === 'ADMIN') sendJson(ws, text);
   });
 }
+// ---- Agent alerts -------------------------------------------------------------------------------
+// View-only events about an agent's OWN clients (client online, deposit / withdrawal requested, position opened / closed).
+// Delivered to the assigned agent's sockets only. A client assigned to the administrator's own entry notifies the admin;
+// an unassigned client notifies nobody (admins already see everything). The payload carries no transaction id and no
+// contact details, and the approve / reject endpoints stay admin-only, so an alert can never be acted on by an agent.
+function emitToAgent(agentId, payload) {
+  const text = JSON.stringify(payload);
+  const toAdmin = agentId === adminAgentId;
+  wss.clients.forEach((ws) => {
+    if (!ws.ctx || ws.ctx.kind === 'CLIENT') return;
+    if (toAdmin ? ws.ctx.kind === 'ADMIN' : ws.ctx.kind === 'AGENT' && ws.ctx.id === agentId) sendJson(ws, text);
+  });
+}
+async function alertAgent(clientId, kind, message, details = {}, { skipAdminEntry = false } = {}) {
+  try {
+    const acc = accountCache.get(clientId);
+    const agentId = acc ? acc.agentId : null;
+    if (agentId === null || agentId === undefined) return;
+    if (skipAdminEntry && agentId === adminAgentId) return; // the admin already receives the actionable version
+    const who = await dbGet(`SELECT full_name FROM clients WHERE id = ?`, [clientId]);
+    const clientName = (who && who.full_name) || 'A client';
+    const createdAt = new Date().toISOString();
+    const r = await dbRun(`INSERT INTO agent_alerts (agent_id, client_id, client_name, kind, message, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, [agentId, clientId, clientName, kind, message.replace('{name}', () => clientName), JSON.stringify(details), createdAt]);
+    emitToAgent(agentId, { type: 'AGENT_ALERT', alert: { id: r.lastID, kind, clientId, clientName, message: message.replace('{name}', () => clientName), details, viewOnly: true, createdAt } });
+  } catch (e) {
+    console.error('[alerts] could not create alert:', e.message);
+  }
+}
+const lastOnlineAlert = new Map(); // clientId -> ms of the last "client online" alert
+function alertClientOnline(clientId, how) {
+  const now = Date.now();
+  const gap = how === 'login' ? 30 * 1000 : 15 * 60 * 1000; // a resumed session (page reopened) is announced at most every 15 min
+  if (now - (lastOnlineAlert.get(clientId) || 0) < gap) return;
+  lastOnlineAlert.set(clientId, now);
+  alertAgent(clientId, 'CLIENT_ONLINE', how === 'login' ? '{name} logged in to their trading account and is online now' : '{name} is online', { how });
+}
+const lotsText = (v) => `${Number(Number(v).toFixed(2))} lot${Number(v) === 1 ? '' : 's'}`;
+const sideText = (side) => (String(side).toUpperCase() === 'SELL' ? 'Sell' : 'Buy');
+
 function closeSockets(predicate, code, reason) {
   wss.clients.forEach((ws) => {
     if (ws.ctx && predicate(ws.ctx)) {
@@ -1496,6 +1548,7 @@ async function openPosition(clientId, params) {
   markToMarket(pos);
   openPositions.push(pos);
   logClientActivity(clientId, 'PLACE_ORDER', { positionId: pos.id, symbol, side, volume, openPrice });
+  alertAgent(clientId, 'POSITION_OPENED', `{name} opened ${symbol} ${sideText(side)} ${lotsText(volume)} @ ${openPrice}`, { symbol, side, volume, openPrice, leverage });
   pushPositions(clientId);
   pushAccount(clientId);
   return pos;
@@ -1529,6 +1582,7 @@ async function closePosition(clientId, positionId) {
     throw new HttpError(500, 'Could not close the position. Please try again.');
   }
   logClientActivity(clientId, 'CLOSE_POSITION', { positionId: pos.id, symbol: pos.symbol, realizedPnL: pnl });
+  alertAgent(clientId, 'POSITION_CLOSED', `{name} closed ${pos.symbol} ${sideText(pos.side)} ${lotsText(pos.volume)} · P&L ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`, { symbol: pos.symbol, side: pos.side, volume: pos.volume, closePrice, realizedPnl: pnl });
   const row = await refreshAccount(clientId);
   pushPositions(clientId);
   return { positionId: pos.id, realizedPnl: pnl, balance: row ? row.balance : null };
@@ -1585,6 +1639,8 @@ app.post(
     if (!isHashed(row.password)) await dbRun(`UPDATE clients SET password = ? WHERE id = ?`, [await hashPassword(String(password).trim()), row.id]);
     logClientActivity(row.id, 'CLIENT_LOGIN', { timestamp: new Date() });
     const token = await createSession('CLIENT', row.id, row.full_name, row.email);
+    await refreshAccount(row.id, { notify: false }).catch(() => {}); // make sure the alert goes to the client's current agent
+    alertClientOnline(row.id, 'login');
     res.json({ success: true, token, client: await publicClient(row, token) });
   }),
 );
@@ -1877,6 +1933,14 @@ async function createCashierRequest(req, type) {
   } catch (e) {
     console.error('[cashier] notification failed:', e.message);
   }
+  // the client's own agent is told too (view-only: approving / rejecting stays with the admin)
+  alertAgent(
+    clientId,
+    type === 'DEPOSIT' ? 'DEPOSIT_REQUEST' : 'WITHDRAWAL_REQUEST',
+    `{name} requested a ${type === 'DEPOSIT' ? 'deposit' : 'withdrawal'} of $${amt.toFixed(2)}${method ? ` via ${method}` : ''} · pending admin approval`,
+    { type, amount: amt, method: method || '' },
+    { skipAdminEntry: true },
+  );
   return tx;
 }
 const cashierHandler = (forcedType) =>
@@ -2009,6 +2073,29 @@ app.get(
   staffAuth(),
   wrap(async (req, res) => {
     res.json({ agents: await listAgents(req.auth) });
+  }),
+);
+
+// Recent alerts for the signed-in agent (the admin sees those of clients assigned to the admin entry). View-only.
+app.get(
+  '/api/crm/agent-alerts',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const agentId = req.auth.kind === 'ADMIN' ? adminAgentId : req.auth.id;
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
+    const rows = agentId ? await dbAll(`SELECT id, client_id, client_name, kind, message, details, created_at FROM agent_alerts WHERE agent_id = ? ORDER BY id DESC LIMIT ?`, [agentId, limit]) : [];
+    res.json({
+      success: true,
+      alerts: rows.map((r) => {
+        let details = {};
+        try {
+          details = JSON.parse(r.details || '{}');
+        } catch (e) {
+          /* keep empty */
+        }
+        return { id: r.id, kind: r.kind, clientId: r.client_id, clientName: r.client_name, message: r.message, details, viewOnly: true, createdAt: r.created_at };
+      }),
+    });
   }),
 );
 
@@ -2240,6 +2327,7 @@ async function deleteClientCascade(clientId, actor) {
   };
   const work = async (tx) => {
     for (const step of plan) await tolerant(tx, step.sql, step.params);
+    await tolerant(tx, `DELETE FROM agent_alerts WHERE client_id = ?`, [clientId]);
     await tolerant(tx, `DELETE FROM sessions WHERE kind = 'CLIENT' AND subject_id = ?`, [clientId]);
     const del = await tx.run(`DELETE FROM clients WHERE id = ?`, [clientId]);
     if (del.changes !== 1) throw new Error('The client row could not be deleted.');
@@ -2301,6 +2389,7 @@ async function deleteAgentCascade(agentId, actor) {
   const n = (await dbGet(`SELECT COUNT(*) AS n FROM clients WHERE agent_id = ?`, [agentId])).n;
   await dbRun(`UPDATE clients SET agent_id = NULL WHERE agent_id = ?`, [agentId]); // clients are kept, just unassigned
   await dbRun(`DELETE FROM sessions WHERE kind = 'AGENT' AND subject_id = ?`, [agentId]);
+  await dbRun(`DELETE FROM agent_alerts WHERE agent_id = ?`, [agentId]).catch(() => {});
   const del = await dbRun(`DELETE FROM crm_agents WHERE id = ?`, [agentId]);
   if (del.changes !== 1) throw new HttpError(500, 'Failed to delete agent.');
   accountCache.forEach((acc) => {
@@ -2668,8 +2757,10 @@ async function handleWsAuth(ws, msg) {
     if (id && accountCache.has(id)) ctx = { kind: 'CLIENT', id };
   }
   if (!ctx) return sendJson(ws, { type: 'AUTH_ERROR', error: 'Authentication failed.' });
+  const alreadyConnected = ctx.kind === 'CLIENT' && [...wss.clients].some((o) => o !== ws && o.ctx && o.ctx.kind === 'CLIENT' && o.ctx.id === ctx.id);
   ws.ctx = ctx;
   sendJson(ws, { type: 'AUTH_OK', kind: ctx.kind, id: ctx.id });
+  if (ctx.kind === 'CLIENT' && !alreadyConnected && msg.token) alertClientOnline(ctx.id, 'session');
   if (ctx.kind === 'CLIENT') {
     const b = balancePayload(ctx.id);
     if (b) sendJson(ws, b);

@@ -43,7 +43,9 @@ import {
   Volume2,
   VolumeX,
   Inbox,
-  Trophy
+  Trophy,
+  LogIn,
+  TrendingDown
 } from 'lucide-react';
 
 /* =====================================================================
@@ -56,6 +58,7 @@ const API = {
   clients: '/api/admin/clients-detailed',
   agents: '/api/crm/agents',
   scoreboard: '/api/admin/agent-scoreboard',
+  alerts: '/api/crm/agent-alerts',
   agentLogin: '/api/admin/agent-login',
   logout: '/api/auth/logout',
   assignAgent: '/api/admin/assign-agent',
@@ -1086,6 +1089,14 @@ export default function AdminPortal() {
   const soundRef = useRef(true);
   soundRef.current = soundOn;
   const bellRef = useRef(null);
+
+  // ---- Agent alerts (view-only): client online, deposit / withdrawal requested, position opened / closed ----
+  // Agents receive these for their own clients (the admin for clients assigned to the admin entry). Nothing here can approve,
+  // reject or change anything: money requests are decided by the admin in Transactions.
+  const [alerts, setAlerts] = useState([]); // newest first
+  const [alertsReadId, setAlertsReadId] = useState(0);
+  const alertsReadKey = currentUser ? `meridian_crm_alerts_read_${currentUser.email || currentUser.name}` : '';
+  const seenAlertRef = useRef(null); // ids already announced; null until the first load (history never pops up)
   const seenTxRef = useRef(null); // ids already announced; null until the first load (so old requests don't all pop up)
   const txStampRef = useRef(0); // last time a live event changed the queue (guards against late poll responses)
   const txPending = txData.pending;
@@ -1288,6 +1299,59 @@ export default function AdminPortal() {
     return () => clearInterval(timer);
   }, [currentUser, activeCrmTab, sbMonth, fetchScoreboard]);
 
+  // Agent alerts: pushed over the socket, with polling as the safety net (each alert is announced exactly once)
+  useEffect(() => {
+    seenAlertRef.current = null;
+    setAlerts([]);
+    setAlertsReadId(alertsReadKey ? Number(loadJSON(alertsReadKey, 0)) || 0 : 0);
+  }, [alertsReadKey]);
+  const mergeAlerts = (prev, incoming) => {
+    const byId = new Map(prev.map((a) => [a.id, a]));
+    incoming.forEach((a) => byId.set(a.id, a));
+    return [...byId.values()].sort((x, y) => y.id - x.id).slice(0, 100);
+  };
+  const announceAlert = useCallback(
+    (a) => {
+      if (!a || !a.id) return;
+      if (!seenAlertRef.current) seenAlertRef.current = new Set();
+      setAlerts((prev) => mergeAlerts(prev, [a]));
+      if (seenAlertRef.current.has(a.id)) return;
+      seenAlertRef.current.add(a.id);
+      toast(a.message, a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST' ? 'warn' : 'ok');
+      if (soundRef.current) playPing();
+      setBellRing(true);
+      setTimeout(() => setBellRing(false), 2000);
+    },
+    [toast]
+  );
+  const announceAlertRef = useRef(announceAlert);
+  announceAlertRef.current = announceAlert;
+  const fetchAlerts = useCallback(async () => {
+    try {
+      const res = await apiFetch(API.alerts);
+      if (!res.ok) return;
+      const data = await readJson(res);
+      if (!Array.isArray(data.alerts)) return;
+      const first = !seenAlertRef.current;
+      if (first) seenAlertRef.current = new Set(data.alerts.map((a) => a.id));
+      setAlerts((prev) => mergeAlerts(prev, data.alerts));
+      if (!first) [...data.alerts].reverse().forEach((a) => announceAlertRef.current(a));
+    } catch {
+      /* the next poll or pushed alert will catch up */
+    }
+  }, []);
+  const markAlertsRead = () => {
+    const top = alerts.length ? alerts[0].id : alertsReadId;
+    setAlertsReadId(top);
+    try {
+      localStorage.setItem(alertsReadKey, JSON.stringify(top));
+    } catch {
+      /* storage unavailable */
+    }
+  };
+  const unreadAlerts = alerts.filter((a) => a.id > alertsReadId).length;
+  const bellCount = (currentUser && currentUser.role === 'ADMIN' ? txStats.count : 0) + unreadAlerts;
+
   // Safety-net polling. Live updates arrive over the WebSocket below; this guarantees convergence
   // even if the socket is blocked by a proxy.
   useEffect(() => {
@@ -1295,24 +1359,26 @@ export default function AdminPortal() {
     const admin = currentUser.role === 'ADMIN';
     fetchClients();
     fetchPortfolios();
+    fetchAlerts();
     if (admin) fetchTransactions();
     const interval = setInterval(() => {
       fetchClients();
       fetchPortfolios();
+      fetchAlerts();
       if (admin) fetchTransactions();
     }, 5000);
     return () => clearInterval(interval);
-  }, [currentUser, fetchClients, fetchPortfolios, fetchTransactions]);
+  }, [currentUser, fetchClients, fetchPortfolios, fetchTransactions, fetchAlerts]);
 
   // Show the number of waiting requests in the browser tab title, and close the bell menu on an outside click / Escape
   useEffect(() => {
-    if (!currentUser || currentUser.role !== 'ADMIN') return undefined;
+    if (!currentUser) return undefined;
     const base = document.title.replace(/^\(\d+\)\s*/, '');
-    document.title = txStats.count > 0 ? `(${txStats.count}) ${base}` : base;
+    document.title = bellCount > 0 ? `(${bellCount}) ${base}` : base;
     return () => {
       document.title = base;
     };
-  }, [currentUser, txStats.count]);
+  }, [currentUser, bellCount]);
   useEffect(() => {
     if (!bellOpen) return undefined;
     const onDown = (e) => {
@@ -1429,6 +1495,9 @@ export default function AdminPortal() {
           break;
         case 'TRANSACTIONS_CHANGED':
           if (currentUser.role === 'ADMIN') fetchTransactionsRef.current && fetchTransactionsRef.current();
+          break;
+        case 'AGENT_ALERT':
+          if (m.alert) announceAlertRef.current(m.alert);
           break;
         case 'SCOREBOARD_CHANGED':
           if (activeTabRef.current === 'scoreboard') fetchScoreboardRef.current && fetchScoreboardRef.current();
@@ -2459,20 +2528,20 @@ export default function AdminPortal() {
               <Activity className="w-3 h-3" />
               {syncError ? 'Sync issue' : liveLink === 'live' ? 'Live' : 'Reconnecting'}
             </span>
-            {isAdmin && (
+            {(
               <div className="relative" ref={bellRef}>
                 <button
                   type="button"
-                  className={`mx-icon-btn !w-9 !h-9 relative ${bellRing ? 'mx-bell' : ''} ${txStats.count > 0 ? '!border-amber-300 !bg-amber-50' : ''}`}
+                  className={`mx-icon-btn !w-9 !h-9 relative ${bellRing ? 'mx-bell' : ''} ${bellCount > 0 ? '!border-amber-300 !bg-amber-50' : ''}`}
                   onClick={() => setBellOpen((o) => !o)}
-                  aria-label={`Deposit and withdrawal requests: ${txStats.count} waiting`}
+                  aria-label={isAdmin ? `Deposit and withdrawal requests: ${txStats.count} waiting` : `Client alerts: ${bellCount} new`}
                   aria-expanded={bellOpen}
                   aria-haspopup="true"
                 >
-                  {txStats.count > 0 ? <BellRing className="w-4 h-4 text-[var(--warn)]" /> : <Bell className="w-4 h-4" />}
-                  {txStats.count > 0 && (
+                  {bellCount > 0 ? <BellRing className="w-4 h-4 text-[var(--warn)]" /> : <Bell className="w-4 h-4" />}
+                  {bellCount > 0 && (
                     <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--bad)] text-white text-[10px] font-bold flex items-center justify-center mx-num">
-                      {txStats.count > 99 ? '99+' : txStats.count}
+                      {bellCount > 99 ? '99+' : bellCount}
                     </span>
                   )}
                 </button>
@@ -2480,9 +2549,11 @@ export default function AdminPortal() {
                   <div className="absolute right-0 mt-2 w-[min(92vw,390px)] mx-card z-50 overflow-hidden mx-in-up shadow-xl">
                     <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--line)]">
                       <div>
-                        <div className="text-sm font-bold text-[var(--ink)]">Cash requests</div>
+                        <div className="text-sm font-bold text-[var(--ink)]">{isAdmin ? 'Cash requests' : 'Client alerts'}</div>
                         <div className="text-[11px] text-[var(--muted)]">
-                          {txStats.count === 0 ? 'Nothing waiting' : `${txStats.deposits} deposit${txStats.deposits === 1 ? '' : 's'} · ${txStats.withdrawals} withdrawal${txStats.withdrawals === 1 ? '' : 's'} waiting`}
+                          {!isAdmin
+                            ? 'View-only · activity from your clients'
+                            : txStats.count === 0 ? 'Nothing waiting' : `${txStats.deposits} deposit${txStats.deposits === 1 ? '' : 's'} · ${txStats.withdrawals} withdrawal${txStats.withdrawals === 1 ? '' : 's'} waiting`}
                         </div>
                       </div>
                       <button
@@ -2497,8 +2568,9 @@ export default function AdminPortal() {
                       </button>
                     </div>
                     <div className="max-h-[340px] overflow-y-auto">
-                      {txStats.count === 0 && <EmptyState icon={Inbox} title="You're all caught up" text="New deposit and withdrawal requests appear here the moment a client submits them." />}
-                      {[...txPending].reverse().slice(0, 8).map((t) => (
+                      {isAdmin && txStats.count === 0 && alerts.length === 0 && <EmptyState icon={Inbox} title="You're all caught up" text="New deposit and withdrawal requests appear here the moment a client submits them." />}
+                      {!isAdmin && alerts.length === 0 && <EmptyState icon={Inbox} title="No client activity yet" text="When your clients go online, request a deposit or withdrawal, or open a trade, it shows up here." />}
+                      {isAdmin && [...txPending].reverse().slice(0, 8).map((t) => (
                         <button
                           key={t.id}
                           type="button"
@@ -2521,7 +2593,37 @@ export default function AdminPortal() {
                           <span className="mx-num text-sm font-bold text-[var(--ink)]">{fmtUSD(t.amount)}</span>
                         </button>
                       ))}
+                      {alerts.length > 0 && (
+                        <div className="flex items-center justify-between px-4 py-2 bg-[var(--raised)] border-b border-[var(--line)]">
+                          <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">{isAdmin ? 'Your assigned clients' : 'Recent client activity'}</span>
+                          {unreadAlerts > 0 && (
+                            <button type="button" className="text-[11px] font-semibold text-[var(--accent)] hover:underline" onClick={markAlertsRead}>
+                              Mark all read
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {alerts.slice(0, 30).map((a) => {
+                        const cash = a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST';
+                        const AIcon = a.kind === 'CLIENT_ONLINE' ? LogIn : a.kind === 'DEPOSIT_REQUEST' ? ArrowDownLeft : a.kind === 'WITHDRAWAL_REQUEST' ? ArrowUpRight : a.kind === 'POSITION_CLOSED' ? TrendingDown : TrendingUp;
+                        const tone = cash ? 'bg-amber-50 border-amber-200 text-amber-700' : a.kind === 'CLIENT_ONLINE' ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700';
+                        return (
+                          <div key={a.id} className={`flex items-start gap-3 px-4 py-3 border-b border-[var(--line)] last:border-0 ${a.id > alertsReadId ? 'bg-[var(--raised)]' : ''}`}>
+                            <span className={`p-2 rounded-xl border ${tone}`}>
+                              <AIcon className="w-4 h-4" />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-sm text-[var(--ink)]">{a.message}</span>
+                              <span className="block text-xs text-[var(--muted)]">
+                                {timeAgo(a.createdAt)}
+                                {cash ? ' · awaiting admin approval' : ''}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
+                    {isAdmin ? (
                     <div className="p-3 border-t border-[var(--line)] bg-[var(--raised)]">
                       <button
                         type="button"
@@ -2534,6 +2636,11 @@ export default function AdminPortal() {
                         <Receipt className="w-4 h-4" /> Open Transactions
                       </button>
                     </div>
+                    ) : (
+                    <div className="px-4 py-2.5 border-t border-[var(--line)] bg-[var(--raised)] text-[11px] text-[var(--muted)]">
+                      Deposits and withdrawals are approved by the admin only.
+                    </div>
+                    )}
                   </div>
                 )}
               </div>
