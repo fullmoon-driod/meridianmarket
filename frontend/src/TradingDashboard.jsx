@@ -177,7 +177,7 @@ const REGIONAL_CRYPTO_CONFIG = {
     country: 'Philippines',
     platform: 'Coins.ph',
     currency: 'USDT (TRC-20)',
-    walletAddress: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    walletAddress: '', // loaded from the server (GET /api/deposit-addresses)
     network: 'Tron Network (TRC20)',
     instructions: 'Send USDT via Coins.ph app to the deposit address below.',
   },
@@ -185,7 +185,7 @@ const REGIONAL_CRYPTO_CONFIG = {
     country: 'Malaysia',
     platform: 'Luno',
     currency: 'USDT (TRC-20)',
-    walletAddress: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    walletAddress: '', // loaded from the server (GET /api/deposit-addresses)
     network: 'Tron Network (TRC20)',
     instructions: 'Transfer USDT directly from your Luno Malaysia wallet.',
   },
@@ -193,7 +193,7 @@ const REGIONAL_CRYPTO_CONFIG = {
     country: 'Thailand',
     platform: 'Binance',
     currency: 'USDT (TRC-20)',
-    walletAddress: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    walletAddress: '', // loaded from the server (GET /api/deposit-addresses)
     network: 'Tron Network (TRC20)',
     instructions: 'Withdraw USDT via Binance Thailand to the official exchange address.',
   },
@@ -206,7 +206,7 @@ const CRYPTO_WALLETS = [
     id: 'usdt-erc20',
     currency: 'USDT',
     network: 'ERC20 (Ethereum)',
-    address: '0xE2B3A63602783a4C19c98760cE158551E6fc2D05',
+    address: '', // loaded from the server
     color: 'from-emerald-50 to-white',
     borderColor: 'border-emerald-200',
   },
@@ -214,7 +214,7 @@ const CRYPTO_WALLETS = [
     id: 'usdt-trc20',
     currency: 'USDT',
     network: 'TRC20 (Tron)',
-    address: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    address: '', // loaded from the server
     color: 'from-blue-50 to-white',
     borderColor: 'border-blue-200',
   },
@@ -222,7 +222,7 @@ const CRYPTO_WALLETS = [
     id: 'eth-erc20',
     currency: 'ETH',
     network: 'ERC20 (Ethereum)',
-    address: '0xE2B3A63602783a4C19c98760cE158551E6fc2D05',
+    address: '', // loaded from the server
     color: 'from-indigo-50 to-white',
     borderColor: 'border-indigo-200',
   },
@@ -230,7 +230,7 @@ const CRYPTO_WALLETS = [
     id: 'btc',
     currency: 'BTC',
     network: 'Bitcoin Native',
-    address: 'bc1qq4r3revsd6tfw427u25xkkqd9xrw5a2m69cvar',
+    address: '', // loaded from the server
     color: 'from-amber-50 to-white',
     borderColor: 'border-amber-200',
   },
@@ -906,6 +906,10 @@ export default function TradingDashboard() {
       } else if (t.status === 'REJECTED') {
         showToast(`Your ${t.type === 'DEPOSIT' ? 'deposit' : 'withdrawal'} of ${fmtUSD(t.amount)} was rejected${t.note ? `: ${t.note}` : '.'}`, 'error', 7000);
       }
+    } else if (msg.type === 'POSITION_AUTO_CLOSED') {
+      const label = msg.reason === 'STOP_LOSS' ? 'Stop loss hit' : msg.reason === 'TAKE_PROFIT' ? 'Take profit hit' : 'Margin call: position closed';
+      const pnl = Number(msg.realizedPnl) || 0;
+      showToast(`${label}: ${msg.side} ${msg.volume} lots ${msg.symbol} closed · ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`, pnl >= 0 ? 'ok' : 'error', 7000);
     } else if (msg.type === 'POSITIONS_UPDATE') {
       setPositionsState((msg.positions || []).map(toPosition));
     } else if (msg.type === 'KYC_UPDATE') {
@@ -970,6 +974,38 @@ export default function TradingDashboard() {
   const [orderVolume, setOrderVolume] = useState('1.00');
   const [stopLoss, setStopLoss] = useState('');
   const [takeProfit, setTakeProfit] = useState('');
+  // Deposit addresses come from the server, so they cannot be edited in the browser.
+  const [depositAddrs, setDepositAddrs] = useState({ regional: {}, wallets: {} });
+  useEffect(() => {
+    let alive = true;
+    apiCall('GET', '/api/deposit-addresses')
+      .then((d) => alive && setDepositAddrs({ regional: d.regional || {}, wallets: d.wallets || {} }))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  // Margin shown on the order ticket is the server's own calculation for this instrument and size.
+  const [marginQuote, setMarginQuote] = useState(null);
+  useEffect(() => {
+    const vol = parseFloat(orderVolume);
+    if (!(vol > 0)) {
+      setMarginQuote(null);
+      return undefined;
+    }
+    let alive = true;
+    const load = () =>
+      apiCall('GET', `/api/trade/margin?symbol=${encodeURIComponent(selectedAssetKey)}&volume=${vol}`)
+        .then((d) => alive && setMarginQuote(d.available ? d.margin : null))
+        .catch(() => alive && setMarginQuote(null));
+    const t = setTimeout(load, 250);
+    const iv = setInterval(load, 3000);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+      clearInterval(iv);
+    };
+  }, [selectedAssetKey, orderVolume]);
   // Real-time valuation: every position is marked to the live market on each quote
   // update. Longs are valued at the bid (what you could sell at), shorts at the ask
   // (what it costs to buy back); P&L is converted to USD with live FX rates.
@@ -1049,7 +1085,7 @@ export default function TradingDashboard() {
       : activeQuote.tradeable === false || activeQuote.stale
         ? 'Market closed or quote stale.'
         : '';
-  const activeCryptoConfig = REGIONAL_CRYPTO_CONFIG[selectedCountry];
+  const activeCryptoConfig = { ...REGIONAL_CRYPTO_CONFIG[selectedCountry], walletAddress: depositAddrs.regional[selectedCountry] || '' };
   const goTo = (key) => {
     setActiveTab(key);
     setAccountMenuOpen(false);
@@ -1117,6 +1153,7 @@ export default function TradingDashboard() {
     navigate('/');
   };
   const handleCopyAddress = (addr, id = null) => {
+    if (!(addr || activeCryptoConfig.walletAddress)) return;
     navigator.clipboard.writeText(addr || activeCryptoConfig.walletAddress);
     if (id) {
       setCopiedWalletId(id);
@@ -1835,7 +1872,7 @@ export default function TradingDashboard() {
                   <div className="td-inset rounded-xl p-3.5 space-y-2.5 text-xs td-num text-slate-600">
                     <div className="flex justify-between">
                       <span>Margin Required:</span>
-                      <span className="text-slate-900 font-bold">$200.00 USD</span>
+                      <span className="text-slate-900 font-bold">{marginQuote === null ? '—' : `${fmtUSD(marginQuote)} USD`}</span>
                     </div>
                     <div className="flex justify-between">
                       <span>Execution Speed:</span>
@@ -2066,7 +2103,7 @@ export default function TradingDashboard() {
               <div className="space-y-1.5">
                 <label className={LABEL}>Deposit Address ({activeCryptoConfig.network})</label>
                 <div className="td-inset rounded-xl p-3.5 flex items-center justify-between gap-2 td-num text-xs">
-                  <span className="text-blue-700 font-bold break-all">{activeCryptoConfig.walletAddress}</span>
+                  <span className="text-blue-700 font-bold break-all">{activeCryptoConfig.walletAddress || 'Loading address…'}</span>
                   <button
                     onClick={() => handleCopyAddress()}
                     className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shrink-0"
@@ -2141,9 +2178,9 @@ export default function TradingDashboard() {
                     </div>
                   </div>
                   <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex items-center justify-between td-num text-[11px]">
-                    <span className="text-slate-800 font-semibold truncate mr-2">{wallet.address}</span>
+                    <span className="text-slate-800 font-semibold truncate mr-2">{depositAddrs.wallets[wallet.id] || 'Loading address…'}</span>
                     <button
-                      onClick={() => handleCopyAddress(wallet.address, wallet.id)}
+                      onClick={() => handleCopyAddress(depositAddrs.wallets[wallet.id], wallet.id)}
                       className="px-2.5 py-1 bg-slate-50 hover:bg-blue-50 text-slate-700 border border-slate-200 rounded text-[11px] font-bold transition flex items-center gap-1 shrink-0"
                     >
                       {copiedWalletId === wallet.id ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
@@ -2445,7 +2482,7 @@ export default function TradingDashboard() {
               <div className="space-y-1.5">
                 <label className={LABEL}>Deposit Address ({activeCryptoConfig.network})</label>
                 <div className="td-inset rounded-xl p-3 flex items-center justify-between td-num text-xs">
-                  <span className="text-blue-700 font-bold truncate mr-2">{activeCryptoConfig.walletAddress}</span>
+                  <span className="text-blue-700 font-bold truncate mr-2">{activeCryptoConfig.walletAddress || 'Loading address…'}</span>
                   <button
                     onClick={() => handleCopyAddress()}
                     className="px-2.5 py-1 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded text-[11px] font-bold shrink-0"

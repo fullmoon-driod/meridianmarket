@@ -22,19 +22,28 @@ console.log(
 // ============================================================================
 // CONFIGURATION
 // ----------------------------------------------------------------------------
-//   ADMIN_EMAIL / ADMIN_PASSWORD   master CRM admin login (checked on the SERVER now; it is no
-//                                  longer hard-coded in the browser bundle). Set both in .env.
+//   ADMIN_EMAIL / ADMIN_PASSWORD   master CRM admin login (checked on the SERVER). ADMIN_PASSWORD is REQUIRED
+//                                  (8+ characters): the server refuses to start without it. Set it in .env.
+//   STOP_OUT_LEVEL                 margin level % at which a client's worst position is closed automatically (default 50, 0 = off)
+//   BACKUP_DIR / BACKUP_KEEP / BACKUP_INTERVAL_HOURS   daily database backups (default ./backups, keep 14, every 24h)
+//   DEPOSIT_WALLETS_JSON           optional JSON that overrides the deposit addresses below, e.g. {"usdt-trc20":"T..."}
 //   DEFAULT_RESET_PASSWORD         temporary password issued by a password reset (default A123456)
 //   ALLOW_SELF_SERVICE_RESET       'true' lets a client reset THEMSELVES to the temporary password
 //                                  from POST /api/forgot-password (email + registered phone must
 //                                  match). Default 'false': the request is queued for CRM staff.
 //   REQUIRE_CLIENT_TOKEN           'true' rejects client API calls that carry no session token.
 //                                  Turn it on once your login page stores `client.token`.
-//   ENFORCE_MARGIN                 'true' rejects orders that exceed free margin (default false)
+//   ENFORCE_MARGIN                 rejects orders that exceed free margin (default on; set 'false' to allow them)
 //   DEFAULT_LEVERAGE               leverage used when an order does not specify one (default 100)
 // ============================================================================
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'klaus@meridianmarket.net').trim().toLowerCase();
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'Wizzy01@';
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '');
+// No built-in default: a password that lives in the source code is a password everyone who ever sees the code knows.
+if (ADMIN_PASSWORD.length < 8) {
+  console.error('[config] FATAL: ADMIN_PASSWORD is missing or shorter than 8 characters.');
+  console.error('[config] Add a line like  ADMIN_PASSWORD=your-strong-password  to ' + envFile + '  and start the server again.');
+  process.exit(1);
+}
 const ADMIN_NAME = (process.env.ADMIN_NAME || 'Klaus Admin').trim() || 'Klaus Admin';
 // The scoreboard's month starts / resets at midnight of the 1st in this time zone (any IANA name, e.g. 'UTC', 'Europe/London')
 const SCOREBOARD_TZ = (() => {
@@ -50,7 +59,8 @@ const SCOREBOARD_TZ = (() => {
 const DEFAULT_RESET_PASSWORD = process.env.DEFAULT_RESET_PASSWORD || 'A123456';
 const ALLOW_SELF_SERVICE_RESET = String(process.env.ALLOW_SELF_SERVICE_RESET).toLowerCase() === 'true';
 const REQUIRE_CLIENT_TOKEN = String(process.env.REQUIRE_CLIENT_TOKEN).toLowerCase() === 'true';
-const ENFORCE_MARGIN = String(process.env.ENFORCE_MARGIN).toLowerCase() === 'true';
+const ENFORCE_MARGIN = String(process.env.ENFORCE_MARGIN).toLowerCase() !== 'false'; // on unless explicitly set to false
+const STOP_OUT_LEVEL = process.env.STOP_OUT_LEVEL === undefined || process.env.STOP_OUT_LEVEL === '' ? 50 : Math.max(0, parseFloat(process.env.STOP_OUT_LEVEL) || 0);
 const DEFAULT_LEVERAGE = Math.min(500, Math.max(1, parseInt(process.env.DEFAULT_LEVERAGE, 10) || 100));
 const STAFF_SESSION_MS = 24 * 60 * 60 * 1000;
 const CLIENT_SESSION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -447,7 +457,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r7-agent-alerts', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r8-risk-backup', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -1527,6 +1537,15 @@ async function openPosition(clientId, params) {
   const openPrice = side === 'BUY' ? q.ask : q.bid; // buyers lift the ask, sellers hit the bid
   const leverage = Math.min(500, Math.max(1, parseInt(params.leverage, 10) || DEFAULT_LEVERAGE));
   const margin = round2((openPrice * volume * contractMultiplier(symbol) * conv) / leverage);
+  const slIn = Math.max(0, parseFloat(params.sl) || 0);
+  const tpIn = Math.max(0, parseFloat(params.tp) || 0);
+  if (side === 'BUY') {
+    if (slIn && slIn >= q.bid) throw new HttpError(400, 'Stop loss must be below the current price for a Buy order.');
+    if (tpIn && tpIn <= q.bid) throw new HttpError(400, 'Take profit must be above the current price for a Buy order.');
+  } else {
+    if (slIn && slIn <= q.ask) throw new HttpError(400, 'Stop loss must be above the current price for a Sell order.');
+    if (tpIn && tpIn >= q.ask) throw new HttpError(400, 'Take profit must be below the current price for a Sell order.');
+  }
   if (ENFORCE_MARGIN) {
     const s = accountSummary(clientId);
     if (margin > s.freeMargin) throw new HttpError(409, `Insufficient free margin (required $${margin.toFixed(2)}, available $${Math.max(0, s.freeMargin).toFixed(2)}).`);
@@ -1554,7 +1573,8 @@ async function openPosition(clientId, params) {
   return pos;
 }
 
-async function closePosition(clientId, positionId) {
+const AUTO_CLOSE_TEXT = { STOP_LOSS: 'was stopped out by stop loss on', TAKE_PROFIT: 'hit take profit on', STOP_OUT: 'was stopped out (margin call) on' };
+async function closePosition(clientId, positionId, reason = 'MANUAL') {
   const idx = openPositions.findIndex((p) => p.id === positionId && p.clientId === clientId);
   if (idx === -1) throw new HttpError(404, 'Position not found (it may already be closed).');
   const pos = openPositions[idx];
@@ -1581,12 +1601,103 @@ async function closePosition(clientId, positionId) {
     console.error('[trade] close failed:', err.message);
     throw new HttpError(500, 'Could not close the position. Please try again.');
   }
-  logClientActivity(clientId, 'CLOSE_POSITION', { positionId: pos.id, symbol: pos.symbol, realizedPnL: pnl });
-  alertAgent(clientId, 'POSITION_CLOSED', `{name} closed ${pos.symbol} ${sideText(pos.side)} ${lotsText(pos.volume)} · P&L ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`, { symbol: pos.symbol, side: pos.side, volume: pos.volume, closePrice, realizedPnl: pnl });
+  logClientActivity(clientId, 'CLOSE_POSITION', { positionId: pos.id, symbol: pos.symbol, realizedPnL: pnl, reason });
+  alertAgent(clientId, 'POSITION_CLOSED', `{name} ${AUTO_CLOSE_TEXT[reason] || 'closed'} ${pos.symbol} ${sideText(pos.side)} ${lotsText(pos.volume)} · P&L ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`, { symbol: pos.symbol, side: pos.side, volume: pos.volume, closePrice, realizedPnl: pnl, reason });
   const row = await refreshAccount(clientId);
+  if (reason !== 'MANUAL') {
+    emitToClient(clientId, { type: 'POSITION_AUTO_CLOSED', reason, positionId: pos.id, symbol: pos.symbol, side: pos.side, volume: pos.volume, closePrice, realizedPnl: pnl, serverTime: Date.now() });
+  }
   pushPositions(clientId);
   return { positionId: pos.id, realizedPnl: pnl, balance: row ? row.balance : null };
 }
+
+// ---- Automatic stop loss / take profit / stop-out ------------------------------------------------
+// Runs on the server twice a second against the live quotes, so it works even when the client's browser is closed.
+let riskBusy = false;
+async function enforceRisk() {
+  if (riskBusy || openPositions.length === 0) return;
+  riskBusy = true;
+  try {
+    for (const pos of [...openPositions]) {
+      if (!openPositions.includes(pos) || !(pos.sl > 0 || pos.tp > 0)) continue;
+      const q = getLiveQuote(pos.symbol);
+      if (!q) continue; // never trigger on a stale or missing quote
+      const px = pos.side === 'BUY' ? q.bid : q.ask; // the price the position would close at
+      let reason = null;
+      if (pos.side === 'BUY') {
+        if (pos.sl > 0 && px <= pos.sl) reason = 'STOP_LOSS';
+        else if (pos.tp > 0 && px >= pos.tp) reason = 'TAKE_PROFIT';
+      } else if (pos.sl > 0 && px >= pos.sl) reason = 'STOP_LOSS';
+      else if (pos.tp > 0 && px <= pos.tp) reason = 'TAKE_PROFIT';
+      if (reason) await closePosition(pos.clientId, pos.id, reason).catch((e) => console.error(`[risk] ${reason} close failed for #${pos.id}:`, e.message));
+    }
+    if (STOP_OUT_LEVEL > 0) {
+      for (const clientId of new Set(openPositions.map((p) => p.clientId))) {
+        for (let guard = 0; guard < 50; guard++) {
+          const mine = openPositions.filter((p) => p.clientId === clientId);
+          if (mine.length === 0 || mine.some((p) => !getLiveQuote(p.symbol))) break; // incomplete prices: never stop out on guesses
+          const s = accountSummary(clientId);
+          if (!s || !(s.marginUsed > 0) || s.marginLevel === null || s.marginLevel > STOP_OUT_LEVEL) break;
+          const worst = mine.reduce((a, b) => ((b.pnl || 0) < (a.pnl || 0) ? b : a));
+          try {
+            await closePosition(clientId, worst.id, 'STOP_OUT');
+          } catch (e) {
+            console.error(`[risk] stop-out failed for client ${clientId}:`, e.message);
+            break;
+          }
+        }
+      }
+    }
+  } finally {
+    riskBusy = false;
+  }
+}
+setInterval(() => enforceRisk().catch((e) => console.error('[risk]', e.message)), 500);
+
+// What a ticket would cost right now (the server's own number, so the order ticket never guesses)
+app.get(
+  '/api/trade/margin',
+  wrap(async (req, res) => {
+    const symbol = String(req.query.symbol || '');
+    const volume = parseFloat(req.query.volume);
+    if (!INSTRUMENTS[symbol] || !Number.isFinite(volume) || volume <= 0) throw new HttpError(400, 'Invalid instrument or volume.');
+    const q = getLiveQuote(symbol);
+    const conv = quoteToUsd(symbol);
+    if (!q || conv === null) return res.json({ success: true, available: false });
+    const leverage = Math.min(500, Math.max(1, parseInt(req.query.leverage, 10) || DEFAULT_LEVERAGE));
+    const price = (q.bid + q.ask) / 2;
+    res.json({ success: true, available: true, margin: round2((price * volume * contractMultiplier(symbol) * conv) / leverage), leverage, price });
+  }),
+);
+
+// ---- Deposit addresses: kept on the server so they cannot be edited in the browser --------------------
+const DEPOSIT_WALLETS = {
+  regional: {
+    Philippines: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    Malaysia: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    Thailand: 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+  },
+  wallets: {
+    'usdt-erc20': '0xE2B3A63602783a4C19c98760cE158551E6fc2D05',
+    'usdt-trc20': 'TJjZoAYLytwapoPKPMBJJiPeJW2GXsB5B2',
+    'eth-erc20': '0xE2B3A63602783a4C19c98760cE158551E6fc2D05',
+    btc: 'bc1qq4r3revsd6tfw427u25xkkqd9xrw5a2m69cvar',
+  },
+};
+try {
+  const o = JSON.parse(process.env.DEPOSIT_WALLETS_JSON || '{}');
+  Object.keys(o).forEach((k) => {
+    if (typeof o[k] !== 'string') return;
+    if (k in DEPOSIT_WALLETS.wallets) DEPOSIT_WALLETS.wallets[k] = o[k];
+    if (k in DEPOSIT_WALLETS.regional) DEPOSIT_WALLETS.regional[k] = o[k];
+  });
+} catch (e) {
+  console.error('[config] DEPOSIT_WALLETS_JSON is not valid JSON, using the built-in addresses:', e.message);
+}
+app.get('/api/deposit-addresses', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, ...DEPOSIT_WALLETS });
+});
 
 // ============================================================================
 // AUTHENTICATION ENDPOINTS
@@ -2844,6 +2955,28 @@ app.use((err, req, res, next) => {
 process.on('unhandledRejection', (e) => console.error('[process] unhandled rejection:', e));
 // One bad message / row must not take the whole trading server (and every client's feed) down with it.
 process.on('uncaughtException', (e) => console.error('[process] uncaught exception (server kept running):', e));
+
+// ---- Automatic database backups (consistent snapshots, taken while the server keeps running) -------------
+const BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || path.join(__dirname, 'backups'));
+const BACKUP_KEEP = Math.max(1, parseInt(process.env.BACKUP_KEEP, 10) || 14);
+const BACKUP_EVERY_MS = Math.max(1, parseFloat(process.env.BACKUP_INTERVAL_HOURS) || 24) * 3600 * 1000;
+async function backupDatabase() {
+  try {
+    await fs.promises.mkdir(BACKUP_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-');
+    const file = path.join(BACKUP_DIR, `meridian-${stamp}.db`);
+    await dbRun(`VACUUM INTO ?`, [file]);
+    const old = (await fs.promises.readdir(BACKUP_DIR)).filter((f) => /^meridian-\d{8}-\d{6}\.db$/.test(f)).sort();
+    for (const f of old.slice(0, Math.max(0, old.length - BACKUP_KEEP))) await fs.promises.unlink(path.join(BACKUP_DIR, f)).catch(() => {});
+    console.log(`[backup] saved ${file} (keeping the latest ${BACKUP_KEEP})`);
+  } catch (e) {
+    console.error('[backup] FAILED:', e.message);
+  }
+}
+dbReady.then(() => {
+  setTimeout(backupDatabase, 30 * 1000);
+  setInterval(backupDatabase, BACKUP_EVERY_MS);
+});
 
 const HTTPS_PORT = process.env.HTTPS_PORT || 443;
 server.listen(HTTPS_PORT, '0.0.0.0', () => {
