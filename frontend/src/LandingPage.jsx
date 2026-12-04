@@ -458,7 +458,7 @@ export default function LandingPage() {
         )}
       </header>
       {/* ================= HERO ================= */}
-      <section className="relative overflow-hidden pt-14 sm:pt-20 pb-20 sm:pb-24 w-full bg-white">
+      <section className="relative overflow-hidden pt-8 sm:pt-20 pb-20 sm:pb-24 w-full bg-white">
         <Aurora />
         <FloatingGlyphs />
         <div className="relative z-10 w-full px-6 sm:px-12">
@@ -472,18 +472,18 @@ export default function LandingPage() {
                 </span>
               </Reveal>
               <Reveal delay={80}>
-                <h1 className="mm-display mt-7 text-[2.6rem] leading-[1.04] sm:text-6xl lg:text-[4.1rem] font-extrabold text-[#0b1224]">
+                <h1 className="mm-display mt-5 sm:mt-7 text-[2.3rem] leading-[1.04] sm:text-6xl lg:text-[4.1rem] font-extrabold text-[#0b1224]">
                   Trade the world&rsquo;s currencies on
                   <span className="mm-gold-text"> raw institutional spreads</span>
                 </h1>
               </Reveal>
               <Reveal delay={140}>
-                <p className="mt-6 text-[15px] sm:text-lg leading-relaxed text-slate-600 max-w-xl mx-auto lg:mx-0">
+                <p className="mt-4 sm:mt-6 text-[15px] sm:text-lg leading-relaxed text-slate-600 max-w-xl mx-auto lg:mx-0">
                   120+ FX pairs, metals, indices and crypto — priced straight from Tier-1 liquidity,
                   with leverage to 1:500 and instant Web3 wallet funding.
                 </p>
               </Reveal>
-              <Reveal delay={200} className="mt-9 flex flex-col sm:flex-row items-stretch sm:items-center gap-3.5 justify-center lg:justify-start">
+              <Reveal delay={200} className="mt-6 sm:mt-9 flex flex-col sm:flex-row items-stretch sm:items-center gap-3.5 justify-center lg:justify-start">
                 <button
                   type="button"
                   onClick={() => openAuth('register')}
@@ -491,6 +491,15 @@ export default function LandingPage() {
                 >
                   <span>Open a live account</span>
                   <ArrowRight className="w-4 h-4 transition-transform duration-300 group-hover:translate-x-1" />
+                </button>
+                {/* Mobile: Log in sits directly under the main call to action, styled like it, so returning clients reach the terminal at once */}
+                <button
+                  type="button"
+                  onClick={() => openAuth('login')}
+                  className="mm-cta group sm:hidden px-8 py-4 rounded-2xl text-white font-extrabold text-sm shadow-xl shadow-blue-900/30 flex items-center justify-center gap-2.5"
+                >
+                  <LogIn className="w-4 h-4" />
+                  <span>Log in</span>
                 </button>
                 <button
                   type="button"
