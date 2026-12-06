@@ -38,6 +38,7 @@ import {
   BellRing,
   Banknote,
   ArrowDownLeft,
+  DollarSign,
   ArrowUpRight,
   Receipt,
   Volume2,
@@ -159,7 +160,8 @@ const normalizeDocs = (c) => {
             name: d.name || d.filename || '',
             mime: d.mime || '',
             url: withToken(safeUrl(d.url || d.path || d.file_url)),
-            uploadedAt: d.uploadedAt || d.uploaded_at || d.created_at || ''
+            uploadedAt: d.uploadedAt || d.uploaded_at || d.created_at || '',
+            category: d.category === 'OTHER' ? 'OTHER' : 'IDENTITY'
           }
     )
     .filter((d) => d.url);
@@ -363,6 +365,7 @@ const describeLog = (l) => {
     case 'WITHDRAWAL_REJECTED': return { kind: 'cash', title: `Withdrawal of ${money(d.amount)} rejected${by}` };
     case 'ADMIN_BONUS_ADDED': return { kind: 'cash', title: `Bonus of ${money(d.amount)} added${by}` };
     case 'ADMIN_BALANCE_ADJUSTMENT': return { kind: 'cash', title: `Balance adjusted ${Number(d.amount) >= 0 ? '+' : '-'}${money(d.amount)}${by}` };
+    case 'DOCUMENT_UPLOADED': return { kind: 'kyc', title: `Uploaded a document${d.documentType ? `: ${d.documentType}` : ''}` };
     case 'KYC_SUBMITTED': return { kind: 'kyc', title: 'Submitted KYC documents' };
     case 'KYC_APPROVED': return { kind: 'kyc', title: `KYC approved${by}` };
     case 'KYC_REJECTED': return { kind: 'kyc', title: `KYC rejected${by}${d.note ? `: ${d.note}` : ''}` };
@@ -617,6 +620,39 @@ function KycPanel({ client, onReview, onRetry, onPreview }) {
               )
             )}
           </div>
+        )}
+      </div>
+
+      <div>
+        <div className="mx-eyebrow mb-3">Other documents ({(client.otherDocs || []).length})</div>
+        {(client.otherDocs || []).length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--line-strong)] p-4 text-center text-xs text-[var(--muted)]">
+            No extra documents (proof of funds, proof of address ...) uploaded by this client.
+          </div>
+        ) : (
+          <ul className="rounded-xl border border-[var(--line)] divide-y divide-[var(--line)] overflow-hidden">
+            {(client.otherDocs || []).map((d) => (
+              <li key={d.id} className="flex items-center gap-3 px-3.5 py-2.5 bg-[var(--bg)]">
+                <FileText className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm text-[var(--ink)] truncate">{d.type}</div>
+                  <div className="text-[11px] text-[var(--muted)] truncate">
+                    {d.name}
+                    {d.uploadedAt ? ` · ${fmtDateTime(String(d.uploadedAt).includes('T') ? d.uploadedAt : String(d.uploadedAt).replace(' ', 'T') + 'Z')}` : ''}
+                  </div>
+                </div>
+                {isImageUrl(d.url) ? (
+                  <button type="button" className="mx-btn mx-btn-sm" onClick={() => onPreview(d)}>
+                    View
+                  </button>
+                ) : (
+                  <a href={d.url} target="_blank" rel="noopener noreferrer" className="mx-btn mx-btn-sm">
+                    Open <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </li>
+            ))}
+          </ul>
         )}
       </div>
 
@@ -1145,6 +1181,7 @@ export default function AdminPortal() {
   const [sbMonth, setSbMonth] = useState(''); // '' = the current month
   const [sbError, setSbError] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState('ALL'); // ALL | DEPOSIT | WITHDRAWAL
+  const [cashMenuOpen, setCashMenuOpen] = useState(false); // green $ menu in the top bar (admin)
   const [txSearch, setTxSearch] = useState('');
   const [txReview, setTxReview] = useState(null); // { tx, decision } awaiting confirmation
   const [txNote, setTxNote] = useState('');
@@ -1231,7 +1268,8 @@ export default function AdminPortal() {
           kycIdNumber: c.kyc_id_number || '',
           kycSubmittedAt: c.kyc_submitted_at || '',
           kycUnsynced: false,
-          kycDocs: normalizeDocs(c),
+          kycDocs: normalizeDocs(c).filter((d) => d.category !== 'OTHER'),
+          otherDocs: normalizeDocs(c).filter((d) => d.category === 'OTHER'),
           stage: c.stage || 'NEW_LEAD',
           balanceUSD: parseFloat(c.balance ?? c.balanceUSD) || 0,
           bonusUSD: parseFloat(c.bonus ?? c.bonusUSD) || 0,
@@ -1575,7 +1613,7 @@ export default function AdminPortal() {
           scheduleRefetch();
           if (activeTabRef.current === 'scoreboard') fetchScoreboardRef.current && fetchScoreboardRef.current();
           if (m.event === 'AGENT_DELETED') fetchBackendAgents();
-          if (m.event === 'DOCUMENT_UPLOADED' && known(m.clientId)) toast('A client just uploaded verification documents — see the KYC Center.', 'warn');
+          if (m.event === 'DOCUMENT_UPLOADED' && known(m.clientId)) toast('A client just uploaded a document — see the KYC Center.', 'warn');
           if (m.event === 'PASSWORD_RESET_REQUESTED' && known(m.clientId)) toast('A client has requested a password reset.', 'warn');
           break;
         default:
@@ -2685,6 +2723,53 @@ export default function AdminPortal() {
                 Updated {new Date(lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
               </span>
             )}
+            {isAdmin && (
+              <div className="relative">
+                <button
+                  type="button"
+                  className="relative w-9 h-9 rounded-full flex items-center justify-center text-white bg-emerald-500 hover:bg-emerald-600 ring-2 ring-emerald-200 shadow-md shadow-emerald-500/30 transition"
+                  onClick={() => setCashMenuOpen((o) => !o)}
+                  aria-label="Funds menu: deposits, withdrawals and history"
+                  aria-expanded={cashMenuOpen}
+                  aria-haspopup="menu"
+                  title="Deposits, withdrawals and history"
+                >
+                  <DollarSign className="w-5 h-5" strokeWidth={2.75} />
+                  {txStats.count > 0 && <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-amber-400 border-2 border-white" />}
+                </button>
+                {cashMenuOpen && (
+                  <>
+                    <button type="button" aria-label="Close funds menu" className="fixed inset-0 z-40 cursor-default" onClick={() => setCashMenuOpen(false)} />
+                    <div role="menu" className="absolute right-0 top-full mt-2 w-56 z-50 rounded-2xl border border-slate-200 bg-white shadow-xl p-2">
+                      {[
+                        ['Deposits', 'PENDING', 'DEPOSIT', ArrowDownLeft],
+                        ['Withdrawals', 'PENDING', 'WITHDRAWAL', ArrowUpRight],
+                        ['History', 'HISTORY', 'ALL', Clock]
+                      ].map(([label, view, type, Icon]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          role="menuitem"
+                          className="w-full px-3 py-2.5 rounded-xl text-sm font-semibold text-left flex items-center gap-3 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 transition"
+                          onClick={() => {
+                            setCashMenuOpen(false);
+                            setTxView(view);
+                            setTxTypeFilter(type);
+                            goTab('transactions');
+                          }}
+                        >
+                          <Icon className="w-4 h-4 text-emerald-600" />
+                          {label}
+                          {label !== 'History' && txStats.count > 0 && (
+                            <span className="ml-auto mx-num text-[11px] text-[var(--muted)]">{(txData.pending || []).filter((t) => t.type === type.toUpperCase()).length}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
             {(
               <div className="relative" ref={bellRef}>
                 <button
@@ -2762,7 +2847,7 @@ export default function AdminPortal() {
                       )}
                       {alerts.slice(0, 30).map((a) => {
                         const cash = a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST';
-                        const AIcon = a.kind === 'CLIENT_ONLINE' ? LogIn : a.kind === 'DEPOSIT_REQUEST' ? ArrowDownLeft : a.kind === 'WITHDRAWAL_REQUEST' ? ArrowUpRight : a.kind === 'POSITION_CLOSED' ? TrendingDown : TrendingUp;
+                        const AIcon = a.kind === 'CLIENT_ONLINE' ? LogIn : a.kind === 'DEPOSIT_REQUEST' ? ArrowDownLeft : a.kind === 'WITHDRAWAL_REQUEST' ? ArrowUpRight : a.kind === 'POSITION_CLOSED' ? TrendingDown : a.kind === 'DOCUMENT_UPLOADED' ? FileText : TrendingUp;
                         const tone = cash ? 'bg-amber-50 border-amber-200 text-amber-700' : a.kind === 'CLIENT_ONLINE' ? 'bg-sky-50 border-sky-200 text-sky-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700';
                         return (
                           <div key={a.id} className={`flex items-start gap-3 px-4 py-3 border-b border-[var(--line)] last:border-0 ${a.id > alertsReadId ? 'bg-[var(--raised)]' : ''}`}>
@@ -2885,7 +2970,7 @@ export default function AdminPortal() {
                     ) : (
                       <ul className="divide-y divide-[var(--line)]">
                         {alerts.slice(0, 8).map((a) => {
-                          const kind = a.kind === 'CLIENT_ONLINE' ? 'login' : a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST' ? 'cash' : 'trade';
+                          const kind = a.kind === 'CLIENT_ONLINE' ? 'login' : a.kind === 'DEPOSIT_REQUEST' || a.kind === 'WITHDRAWAL_REQUEST' ? 'cash' : a.kind === 'DOCUMENT_UPLOADED' ? 'kyc' : 'trade';
                           const Icon = TIMELINE_ICON[kind];
                           return (
                             <li key={a.id} className="py-2.5 flex items-start gap-3">
@@ -3390,7 +3475,7 @@ export default function AdminPortal() {
                                       </div>
                                     </div>
                                   </td>
-                                  <td className="mx-td text-right mx-num text-[var(--ink)]">{fmtUSD(r.client.balanceUSD)}</td>
+                                  <td className="mx-td text-right mx-num text-[var(--ok)] font-semibold">{fmtUSD(r.client.balanceUSD)}</td>
                                   <td className={`mx-td text-right mx-num font-medium ${r.openCount ? pnlTone(r.floating) : 'text-[var(--muted)]'}`}>{r.openCount ? fmtPnl(r.floating) : '—'}</td>
                                   <td className="mx-td text-right mx-num font-semibold text-[var(--ink)]">{fmtUSD(r.equity)}</td>
                                   <td className="mx-td text-right mx-num text-[var(--muted)]">{r.openCount ? fmtUSD(r.marginUsed) : '—'}</td>

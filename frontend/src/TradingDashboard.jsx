@@ -15,6 +15,7 @@ import {
   Clock,
   Globe,
   Upload,
+  DollarSign,
   Copy,
   Check,
   QrCode,
@@ -1150,6 +1151,21 @@ export default function TradingDashboard() {
       }
       return next;
     });
+  // Funds menu in the header (green $): Deposit / Withdrawal / History
+  const [cashMenuOpen, setCashMenuOpen] = useState(false);
+  const [historyTx, setHistoryTx] = useState([]);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState('ALL');
+  // KYC page: identity verification / other documents (proof of funds ...)
+  const [kycTab, setKycTab] = useState('identity');
+  const [otherDocs, setOtherDocs] = useState([]);
+  const [otherTypes, setOtherTypes] = useState(['Proof of funds', 'Proof of address', 'Bank statement', 'Source of wealth', 'Other']);
+  const [otherType, setOtherType] = useState('Proof of funds');
+  const [otherFile, setOtherFile] = useState(null);
+  const [otherFileError, setOtherFileError] = useState('');
+  const [otherBusy, setOtherBusy] = useState(false);
+  const [otherLoaded, setOtherLoaded] = useState(false);
+  const otherFileInputRef = useRef(null);
   // Edit stop loss / take profit of an open position
   const [editPos, setEditPos] = useState(null); // { id, symbol, type, sl, tp }
   const [editBusy, setEditBusy] = useState(false);
@@ -1434,6 +1450,84 @@ export default function TradingDashboard() {
       }
     );
   };
+  const handleOtherFile = (file) => {
+    if (!file) return;
+    const typeOk = ['image/png', 'image/jpeg', 'application/pdf'].includes(file.type) || (!file.type && /\.(png|jpe?g|pdf)$/i.test(file.name));
+    if (!typeOk) {
+      setOtherFile(null);
+      setOtherFileError('Unsupported file type. Please upload a PNG, JPG or PDF.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setOtherFile(null);
+      setOtherFileError('File is too large. Maximum size is 10MB.');
+      return;
+    }
+    setOtherFileError('');
+    setOtherFile(file);
+  };
+  const loadOtherDocs = async () => {
+    const { token } = sessionRef.current;
+    if (!token) return;
+    try {
+      const d = await apiCall('GET', '/api/client/documents', { token });
+      if (Array.isArray(d.documents)) setOtherDocs(d.documents);
+      if (Array.isArray(d.types) && d.types.length) setOtherTypes(d.types);
+      setOtherLoaded(true);
+    } catch (e) {
+      /* the list refreshes the next time the tab is opened */
+    }
+  };
+  const handleOtherSubmit = async (e) => {
+    e.preventDefault();
+    if (otherBusy) return;
+    const { token } = sessionRef.current;
+    if (!token) {
+      showToast('Please sign in again to upload documents.', 'error');
+      return;
+    }
+    if (!otherFile) {
+      setOtherFileError('Please choose a file to upload.');
+      return;
+    }
+    setOtherBusy(true);
+    try {
+      const dataBase64 = await readFileAsBase64(otherFile);
+      await apiCall('POST', '/api/client/documents/upload', { token, body: { documentType: otherType, fileName: otherFile.name, dataBase64 } });
+      setOtherFile(null);
+      setOtherFileError('');
+      showToast('Document received. Our team will review it.');
+      loadOtherDocs();
+    } catch (err) {
+      setOtherFileError(err.message || 'Upload failed. Please try again.');
+      showToast(err.message || 'Upload failed. Please try again.', 'error');
+    } finally {
+      setOtherBusy(false);
+    }
+  };
+  const loadHistory = async () => {
+    const { token } = sessionRef.current;
+    if (!token) return;
+    try {
+      const d = await apiCall('GET', '/api/client/history', { token });
+      if (Array.isArray(d.transactions)) setHistoryTx(d.transactions);
+      setHistoryLoaded(true);
+    } catch (e) {
+      /* retried on the next refresh */
+    }
+  };
+  const txSignature = txList.map((t) => `${t.id}:${t.status}`).join('|');
+  useEffect(() => {
+    if (activeTab !== 'history') return undefined;
+    loadHistory();
+    const iv = setInterval(loadHistory, 15000);
+    return () => clearInterval(iv);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, txSignature, balanceUSD]);
+  useEffect(() => {
+    if (activeTab === 'kyc' && kycTab === 'other') loadOtherDocs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, kycTab]);
   const handleKycSubmit = async (e) => {
     e.preventDefault();
     if (kycBusy || kycState.status === 'verified') return;
@@ -1816,7 +1910,7 @@ export default function TradingDashboard() {
             <Wallet className="w-4 h-4 text-blue-300" />
             <div className="leading-tight">
               <div className="text-[9px] uppercase tracking-[0.18em] text-slate-400 font-semibold">Balance</div>
-              <div className="text-sm text-white font-extrabold">{fmtUSD(balanceUSD)}</div>
+              <div className="text-sm text-emerald-400 font-extrabold">{fmtUSD(balanceUSD)}</div>
             </div>
           </div>
           <div
@@ -1827,17 +1921,68 @@ export default function TradingDashboard() {
             <span className="text-slate-500 hidden md:inline">Equity:</span>
             <span className="text-blue-700 font-extrabold">{fmtUSD(equityUSD)}</span>
           </div>
-          <button
-            onClick={() => {
-              setCashError('');
-              setIsWithdrawOpen(true);
-            }}
-            className={`${BTN_GHOST} px-3 sm:px-4 py-2 text-xs flex items-center gap-1.5`}
-            title="Withdraw"
-          >
-            <ArrowUpRight className="w-4 h-4 text-blue-600" />
-            <span className="hidden sm:inline">Withdraw</span>
-          </button>
+          {/* Funds menu: Deposit / Withdrawal / History */}
+          <div className="relative">
+            <button
+              onClick={() => setCashMenuOpen((v) => !v)}
+              aria-expanded={cashMenuOpen}
+              aria-haspopup="menu"
+              aria-label="Funds menu: deposit, withdrawal and history"
+              title="Deposit, withdraw and history"
+              className={`relative w-10 h-10 rounded-full flex items-center justify-center text-white transition shadow-md shadow-emerald-500/30 ring-2 ${
+                cashMenuOpen || activeTab === 'history' ? 'bg-emerald-600 ring-emerald-300' : 'bg-emerald-500 hover:bg-emerald-600 ring-emerald-200'
+              }`}
+            >
+              <DollarSign className="w-5 h-5" strokeWidth={2.75} />
+              {txList.some((t) => t.status === 'PENDING') && <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-amber-400 border-2 border-white" aria-label="Pending request" />}
+            </button>
+            {cashMenuOpen && (
+              <>
+                <button aria-label="Close funds menu" className="fixed inset-0 z-40 cursor-default" onClick={() => setCashMenuOpen(false)} />
+                <div role="menu" className="absolute right-0 top-full mt-2 w-60 td-panel rounded-2xl p-2 z-50 td-enter">
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setCashMenuOpen(false);
+                      goTo('deposit');
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold text-left flex items-center gap-3 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 transition"
+                  >
+                    <Wallet className="w-4 h-4 text-emerald-600" />
+                    Deposit
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setCashMenuOpen(false);
+                      setCashError('');
+                      setIsWithdrawOpen(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold text-left flex items-center gap-3 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 transition"
+                  >
+                    <ArrowUpRight className="w-4 h-4 text-emerald-600" />
+                    Withdrawal
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setCashMenuOpen(false);
+                      goTo('history');
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-sm font-semibold text-left flex items-center gap-3 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 transition"
+                  >
+                    <Clock className="w-4 h-4 text-emerald-600" />
+                    History
+                    {txList.filter((t) => t.status === 'PENDING').length > 0 && (
+                      <span className="ml-auto whitespace-nowrap text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                        {txList.filter((t) => t.status === 'PENDING').length} pending
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
           {/* Account menu: Deposit / KYC / Profile / Gateway */}
           <div className="relative">
             <button
@@ -1914,7 +2059,7 @@ export default function TradingDashboard() {
       >
         <div>
           <div className="text-slate-500 leading-none">Balance</div>
-          <div className="font-bold text-slate-900 truncate">{fmtUSD(balanceUSD)}</div>
+          <div className="font-bold text-emerald-600 truncate">{fmtUSD(balanceUSD)}</div>
         </div>
         <div>
           <div className="text-slate-500 leading-none">Equity</div>
@@ -2637,8 +2782,105 @@ export default function TradingDashboard() {
         )}
         {/* ======================= KYC COMPLIANCE ======================= */}
         {activeTab === 'kyc' && (
-          <div className="max-w-2xl mx-auto py-4 td-enter">
-            <div className="td-panel rounded-2xl p-5 sm:p-8 space-y-6">
+          <div className="max-w-2xl mx-auto py-4 td-enter space-y-4">
+            <div className="flex gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-sm font-bold" role="tablist" aria-label="KYC sections">
+              {[
+                ['identity', 'KYC Verification'],
+                ['other', 'Other Documents'],
+              ].map(([k, label]) => (
+                <button
+                  key={k}
+                  role="tab"
+                  aria-selected={kycTab === k}
+                  onClick={() => setKycTab(k)}
+                  className={`flex-1 px-4 py-2.5 rounded-lg transition ${kycTab === k ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30' : 'text-slate-600 hover:text-blue-700 hover:bg-white'}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {kycTab === 'other' && (
+              <div className="td-panel rounded-2xl p-5 sm:p-8 space-y-6">
+                <div className="border-b border-slate-200 pb-4">
+                  <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+                    <Upload className="w-5 h-5 text-blue-600" />
+                    <span>Other Documents</span>
+                  </h2>
+                  <p className="text-sm text-slate-500 mt-1.5">
+                    Send extra documents such as proof of funds or proof of address whenever our team asks for them. You can upload at any time, including after your identity is verified.
+                  </p>
+                </div>
+                <form onSubmit={handleOtherSubmit} className="space-y-4">
+                  <div>
+                    <label className={LABEL}>Document Type</label>
+                    <select value={otherType} onChange={(e) => setOtherType(e.target.value)} className={FIELD}>
+                      {otherTypes.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div
+                    onClick={() => otherFileInputRef.current && otherFileInputRef.current.click()}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      handleOtherFile(e.dataTransfer.files && e.dataTransfer.files[0]);
+                    }}
+                    className="border-2 border-dashed border-blue-200 hover:border-blue-500 rounded-xl p-8 text-center cursor-pointer transition bg-blue-50/50"
+                  >
+                    <input
+                      ref={otherFileInputRef}
+                      type="file"
+                      accept=".png,.jpg,.jpeg,.pdf,image/png,image/jpeg,application/pdf"
+                      className="hidden"
+                      aria-label="Choose a document to upload"
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        handleOtherFile(e.target.files && e.target.files[0]);
+                        e.target.value = '';
+                      }}
+                    />
+                    <Upload className="w-8 h-8 text-blue-600 mx-auto mb-2" />
+                    <div className="text-sm font-bold text-slate-900">Click or drag your document here</div>
+                    <div className={`text-xs mt-1 ${otherFileError ? 'text-red-600' : 'text-slate-500'}`}>
+                      {otherFileError || (otherFile ? otherFile.name : 'PNG, JPG or PDF (Max 10MB)')}
+                    </div>
+                  </div>
+                  <button type="submit" disabled={otherBusy} className={`${BTN_PRIMARY} w-full py-3.5 text-sm disabled:opacity-60`}>
+                    {otherBusy ? 'Uploading…' : 'Upload document'}
+                  </button>
+                </form>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 pb-3 mb-1 border-b border-slate-200">
+                    <Clock className="w-4 h-4 text-blue-600" />
+                    <span>Your uploaded documents</span>
+                  </h3>
+                  {otherDocs.length === 0 ? (
+                    <div className="text-xs text-slate-500 py-4 text-center">{otherLoaded ? 'No documents uploaded yet.' : 'Loading…'}</div>
+                  ) : (
+                    <ul className="divide-y divide-slate-100">
+                      {otherDocs.map((d) => (
+                        <li key={d.id} className="py-3 flex items-center gap-3">
+                          <span className="p-2 rounded-xl border bg-blue-50 border-blue-200 text-blue-700">
+                            <FileCheck className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-slate-900">{d.type}</div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {d.name} · {d.uploadedAt ? new Date(d.uploadedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                            </div>
+                          </div>
+                          <span className="text-[11px] font-bold px-2.5 py-1 rounded-full border whitespace-nowrap bg-emerald-50 text-emerald-700 border-emerald-200">Received</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+            <div className={`td-panel rounded-2xl p-5 sm:p-8 space-y-6 ${kycTab === 'other' ? 'hidden' : ''}`}>
               <div className="border-b border-slate-200 pb-4 flex items-start justify-between gap-4">
                 <div>
                   <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
@@ -2745,6 +2987,115 @@ export default function TradingDashboard() {
             </div>
           </div>
         )}
+        {/* ======================= HISTORY ======================= */}
+        {activeTab === 'history' && (() => {
+          const KIND = {
+            DEPOSIT: { label: 'Deposit', sign: 1, icon: Wallet, tone: 'bg-emerald-50 border-emerald-200 text-emerald-700' },
+            WITHDRAWAL: { label: 'Withdrawal', sign: -1, icon: ArrowUpRight, tone: 'bg-blue-50 border-blue-200 text-blue-700' },
+            CREDIT: { label: 'Balance credit', sign: 1, icon: Wallet, tone: 'bg-emerald-50 border-emerald-200 text-emerald-700' },
+            DEBIT: { label: 'Balance adjustment', sign: -1, icon: ArrowUpRight, tone: 'bg-slate-50 border-slate-200 text-slate-600' },
+            BONUS: { label: 'Bonus', sign: 1, icon: Star, tone: 'bg-amber-50 border-amber-200 text-amber-700' },
+          };
+          const STATUS = {
+            PENDING: { label: 'Pending review', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+            APPROVED: { label: 'Completed', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+            REJECTED: { label: 'Rejected', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+          };
+          const FILTERS = [
+            ['ALL', 'All'],
+            ['DEPOSIT', 'Deposits'],
+            ['WITHDRAWAL', 'Withdrawals'],
+            ['OTHER', 'Credits & bonuses'],
+          ];
+          const rows = historyTx.filter((t) => (historyFilter === 'ALL' ? true : historyFilter === 'OTHER' ? !['DEPOSIT', 'WITHDRAWAL'].includes(t.type) : t.type === historyFilter));
+          const done = historyTx.filter((t) => t.status === 'APPROVED');
+          const totalIn = done.filter((t) => (KIND[t.type] || { sign: 0 }).sign > 0).reduce((a, t) => a + (Number(t.amount) || 0), 0);
+          const totalOut = done.filter((t) => (KIND[t.type] || { sign: 0 }).sign < 0).reduce((a, t) => a + (Number(t.amount) || 0), 0);
+          return (
+            <div className="max-w-3xl mx-auto py-2 space-y-4 td-enter">
+              <div className="td-panel rounded-2xl p-5 sm:p-7">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200">
+                  <div>
+                    <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+                      <Clock className="w-5 h-5 text-emerald-600" />
+                      <span>Transaction History</span>
+                    </h2>
+                    <p className="text-sm text-slate-500 mt-1">Every deposit, withdrawal, credit and bonus on your account.</p>
+                  </div>
+                  <div className="flex gap-2">
+                    <button onClick={() => goTo('deposit')} className={`${BTN_PRIMARY} px-4 py-2 text-xs flex items-center gap-1.5`}>
+                      <Wallet className="w-3.5 h-3.5" /> Deposit
+                    </button>
+                    <button
+                      onClick={() => {
+                        setCashError('');
+                        setIsWithdrawOpen(true);
+                      }}
+                      className={`${BTN_GHOST} px-4 py-2 text-xs flex items-center gap-1.5`}
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5 text-blue-600" /> Withdraw
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3 mt-4">
+                  <div className="td-inset rounded-xl p-3.5">
+                    <div className="text-[11px] text-slate-500 font-semibold uppercase tracking-wide">Total in</div>
+                    <div className="td-num text-lg font-extrabold text-emerald-600">+{fmtUSD(totalIn)}</div>
+                  </div>
+                  <div className="td-inset rounded-xl p-3.5">
+                    <div className="text-[11px] text-slate-500 font-semibold uppercase tracking-wide">Total out</div>
+                    <div className="td-num text-lg font-extrabold text-slate-900">-{fmtUSD(totalOut)}</div>
+                  </div>
+                </div>
+                <div className="flex gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-[11px] font-bold overflow-x-auto td-scroll mt-4" role="group" aria-label="Filter transactions">
+                  {FILTERS.map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setHistoryFilter(k)}
+                      aria-pressed={historyFilter === k}
+                      className={`px-3 py-2 rounded-lg transition shrink-0 ${historyFilter === k ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30' : 'text-slate-600 hover:text-blue-700 hover:bg-white'}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {rows.length === 0 ? (
+                  <div className="text-center py-12 text-sm text-slate-500">{historyLoaded ? 'No transactions yet.' : 'Loading…'}</div>
+                ) : (
+                  <ul className="divide-y divide-slate-100 mt-2">
+                    {rows.map((t) => {
+                      const k = KIND[t.type] || { label: t.type, sign: 1, icon: Wallet, tone: 'bg-slate-50 border-slate-200 text-slate-600' };
+                      const st = STATUS[t.status] || STATUS.PENDING;
+                      const Icon = k.icon;
+                      const method = t.method === 'ADMIN_ADJUSTMENT' || t.method === 'ADMIN_BONUS' ? 'Added by our team' : t.method || '—';
+                      return (
+                        <li key={t.id} className="py-3.5 flex items-center gap-3">
+                          <span className={`p-2 rounded-xl border ${k.tone}`}>
+                            <Icon className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-slate-900">{k.label}</div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {method} · {t.createdAt ? new Date(t.createdAt).toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
+                              {t.status === 'REJECTED' && t.note ? ` · ${t.note}` : ''}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className={`td-num text-sm font-extrabold ${t.status === 'REJECTED' ? 'text-slate-400 line-through' : k.sign > 0 ? 'text-emerald-600' : 'text-slate-900'}`}>
+                              {k.sign > 0 ? '+' : '-'}
+                              {fmtUSD(t.amount)}
+                            </div>
+                            <span className={`inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full border whitespace-nowrap ${st.cls}`}>{st.label}</span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </div>
+          );
+        })()}
         {/* ======================= PROFILE ======================= */}
         {activeTab === 'profile' && (
           <div className="max-w-5xl mx-auto py-2 space-y-5 td-enter">

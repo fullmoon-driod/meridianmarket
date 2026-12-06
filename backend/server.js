@@ -404,6 +404,7 @@ async function initDatabase() {
   await dbRun(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`);
 
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_positions_client_status ON positions (client_id, status)`).catch((e) => console.warn('[db] optional index skipped:', e.message));
+  await addColumn('kyc_documents', 'category', 'TEXT'); // NULL / 'IDENTITY' = identity verification, 'OTHER' = extra documents (proof of funds ...)
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_kycdocs_client ON kyc_documents (client_id)`).catch((e) => console.warn('[db] optional index skipped:', e.message));
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_clients_agent ON clients (agent_id)`).catch((e) => console.warn('[db] optional index skipped:', e.message));
   await dbRun(`CREATE INDEX IF NOT EXISTS idx_sessions_subject ON sessions (kind, subject_id)`).catch((e) => console.warn('[db] optional index skipped:', e.message));
@@ -457,7 +458,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r9-layout', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r10-docs-history', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -1471,6 +1472,7 @@ const publicDoc = (d) => ({
   mime: d.mime_type,
   url: docUrl(d),
   uploadedAt: d.created_at,
+  category: d.category === 'OTHER' ? 'OTHER' : 'IDENTITY',
 });
 
 function kycFields(row, docCount) {
@@ -1493,7 +1495,7 @@ function kycFields(row, docCount) {
 async function notifyKyc(clientId) {
   const row = await dbGet(`SELECT * FROM clients WHERE id = ?`, [clientId]);
   if (!row) return;
-  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ?`, [clientId])).n;
+  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ? AND COALESCE(category, 'IDENTITY') <> 'OTHER'`, [clientId])).n;
   const payload = { type: 'KYC_UPDATE', clientId, ...kycFields(row, n), serverTime: Date.now() };
   emitToClient(clientId, payload);
   emitToStaff(payload, row.agent_id === null ? 0 : row.agent_id);
@@ -1502,7 +1504,7 @@ const notifyStaffRefresh = (event, clientId) => emitToStaff({ type: 'CLIENT_EVEN
 
 // What a client is allowed to know about themselves (never the password hash)
 async function publicClient(row, token) {
-  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ?`, [row.id])).n;
+  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ? AND COALESCE(category, 'IDENTITY') <> 'OTHER'`, [row.id])).n;
   const out = {
     id: row.id,
     full_name: row.full_name,
@@ -1934,14 +1936,14 @@ app.post(
     if (buf.length > MAX_KYC_BYTES) throw new HttpError(413, 'File is too large. Maximum size is 10MB.');
     const kind = sniffFile(buf);
     if (!kind) throw new HttpError(400, 'Unsupported file type. Please upload a PNG, JPG or PDF.');
-    const count = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ?`, [clientId])).n;
+    const count = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ? AND COALESCE(category, 'IDENTITY') <> 'OTHER'`, [clientId])).n;
     if (count >= MAX_KYC_DOCS_PER_CLIENT) throw new HttpError(400, 'Document limit reached. Please contact support.');
 
     const storedName = `${clientId}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${kind.ext}`;
     await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
     await fs.promises.writeFile(path.join(UPLOAD_DIR, storedName), buf, { mode: 0o640 });
     try {
-      await dbRun(`INSERT INTO kyc_documents (client_id, doc_type, file_name, mime_type, size, stored_name) VALUES (?, ?, ?, ?, ?, ?)`, [
+      await dbRun(`INSERT INTO kyc_documents (client_id, doc_type, file_name, mime_type, size, stored_name, category) VALUES (?, ?, ?, ?, ?, ?, 'IDENTITY')`, [
         clientId,
         documentType,
         cleanText(body.fileName, 160) || `document${kind.ext}`,
@@ -1964,6 +1966,66 @@ app.post(
     notifyStaffRefresh('DOCUMENT_UPLOADED', clientId);
     const fresh = await dbGet(`SELECT * FROM clients WHERE id = ?`, [clientId]);
     res.json({ success: true, message: 'Documents received. Awaiting compliance review.', client: await publicClient(fresh) });
+  }),
+);
+
+// ---- Other documents (proof of funds, proof of address ...) ---------------------------------------
+// Open to every client at any time, also after identity verification is approved. These files never change the
+// KYC status; they are kept for the client's agent and the admin to review (CRM: client profile > KYC).
+const OTHER_DOC_TYPES = ['Proof of funds', 'Proof of address', 'Bank statement', 'Source of wealth', 'Other'];
+const MAX_OTHER_DOCS_PER_CLIENT = 30;
+app.post(
+  '/api/client/documents/upload',
+  clientAuth(),
+  wrap(async (req, res) => {
+    const clientId = req.clientId;
+    const row = await dbGet(`SELECT * FROM clients WHERE id = ?`, [clientId]);
+    if (!row) throw new HttpError(404, 'Client not found.');
+    const body = req.body || {};
+    const asked = cleanText(body.documentType, 40);
+    const documentType = OTHER_DOC_TYPES.find((t) => t.toLowerCase() === asked.toLowerCase()) || 'Other';
+    const b64 = String(body.dataBase64 || body.file || '').replace(/^data:[^;]+;base64,/, '');
+    if (!b64) throw new HttpError(400, 'Please attach a document image or PDF.');
+    const buf = Buffer.from(b64, 'base64');
+    if (!buf.length) throw new HttpError(400, 'The uploaded file is empty.');
+    if (buf.length > MAX_KYC_BYTES) throw new HttpError(413, 'File is too large. Maximum size is 10MB.');
+    const kind = sniffFile(buf);
+    if (!kind) throw new HttpError(400, 'Unsupported file type. Please upload a PNG, JPG or PDF.');
+    const count = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ? AND category = 'OTHER'`, [clientId])).n;
+    if (count >= MAX_OTHER_DOCS_PER_CLIENT) throw new HttpError(400, 'Document limit reached. Please contact support.');
+    const storedName = `${clientId}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${kind.ext}`;
+    await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
+    await fs.promises.writeFile(path.join(UPLOAD_DIR, storedName), buf, { mode: 0o640 });
+    let docId;
+    try {
+      const r = await dbRun(`INSERT INTO kyc_documents (client_id, doc_type, file_name, mime_type, size, stored_name, category) VALUES (?, ?, ?, ?, ?, ?, 'OTHER')`, [
+        clientId,
+        documentType,
+        cleanText(body.fileName, 160) || `document${kind.ext}`,
+        kind.mime,
+        buf.length,
+        storedName,
+      ]);
+      docId = r.lastID;
+    } catch (e) {
+      await fs.promises.unlink(path.join(UPLOAD_DIR, storedName)).catch(() => {});
+      throw e;
+    }
+    logClientActivity(clientId, 'DOCUMENT_UPLOADED', { documentType, mime: kind.mime, bytes: buf.length });
+    notifyStaffRefresh('DOCUMENT_UPLOADED', clientId);
+    alertAgent(clientId, 'DOCUMENT_UPLOADED', `{name} uploaded a document: ${documentType}`, { documentType });
+    const doc = await dbGet(`SELECT id, client_id, doc_type, category, file_name, mime_type, stored_name, created_at FROM kyc_documents WHERE id = ?`, [docId]);
+    res.json({ success: true, message: 'Document received. Our team will review it.', document: clientDoc(doc) });
+  }),
+);
+// What the client may see of their own extra documents (no download link: files are for staff only)
+const clientDoc = (d) => ({ id: d.id, type: d.doc_type || 'Other', name: d.file_name || '', uploadedAt: isoOf(d.created_at) || d.created_at });
+app.get(
+  '/api/client/documents',
+  clientAuth(),
+  wrap(async (req, res) => {
+    const rows = await dbAll(`SELECT id, client_id, doc_type, category, file_name, mime_type, stored_name, created_at FROM kyc_documents WHERE client_id = ? AND category = 'OTHER' ORDER BY id DESC`, [req.clientId]);
+    res.json({ success: true, types: OTHER_DOC_TYPES, documents: rows.map(clientDoc) });
   }),
 );
 
@@ -2110,6 +2172,15 @@ const handleMyTransactions = wrap(async (req, res) => {
   const rows = await dbAll(`SELECT * FROM transactions WHERE client_id = ? AND type IN ('DEPOSIT','WITHDRAWAL') ORDER BY id DESC LIMIT 30`, [req.clientId]);
   res.json({ success: true, transactions: rows.map(publicTx) });
 });
+// Every cash record on the account: deposits, withdrawals, balance credits / debits and bonuses (newest first)
+app.get(
+  '/api/client/history',
+  clientAuth(),
+  wrap(async (req, res) => {
+    const rows = await dbAll(`SELECT * FROM transactions WHERE client_id = ? AND type IN ('DEPOSIT','WITHDRAWAL','CREDIT','DEBIT','BONUS') ORDER BY id DESC LIMIT 1000`, [req.clientId]);
+    res.json({ success: true, transactions: rows.map(publicTx) });
+  }),
+);
 app.get('/api/client/transactions', clientAuth(), handleMyTransactions);
 app.get('/api/client/transactions/:clientId', clientAuth(), handleMyTransactions);
 
@@ -2152,12 +2223,13 @@ app.get(
       if (w.readyState === WebSocket.OPEN && w.ctx && w.ctx.kind === 'CLIENT') onlineIds.add(w.ctx.id);
     });
     const docsByClient = new Map();
-    (await dbAll(`SELECT id, client_id, doc_type, file_name, mime_type, stored_name, created_at FROM kyc_documents ORDER BY id`)).forEach((d) => {
+    (await dbAll(`SELECT id, client_id, doc_type, category, file_name, mime_type, stored_name, created_at FROM kyc_documents ORDER BY id`)).forEach((d) => {
       if (!docsByClient.has(d.client_id)) docsByClient.set(d.client_id, []);
       docsByClient.get(d.client_id).push(d);
     });
     const clients = rows.map((c) => {
       const docs = docsByClient.get(c.id) || [];
+      const idDocCount = docs.filter((d) => d.category !== 'OTHER').length;
       const s = summarize(c.id, c.balance, c.bonus);
       return {
         id: c.id,
@@ -2178,7 +2250,7 @@ app.get(
         is_online: onlineIds.has(c.id),
         must_change_password: !!c.must_change_password,
         reset_requested: c.reset_requests > 0,
-        ...kycFields(c, docs.length),
+        ...kycFields(c, idDocCount),
         kyc_documents: docs.map(publicDoc),
       };
     });
@@ -2752,7 +2824,7 @@ const handleKycReview = wrap(async (req, res) => {
   logClientActivity(clientId, `KYC_${status}`, { kycStatus: status, note: note || null, by: req.auth.name });
   await notifyKyc(clientId); // the client's dashboard and every open CRM update immediately
   const row = await dbGet(`SELECT * FROM clients WHERE id = ?`, [clientId]);
-  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ?`, [clientId])).n;
+  const n = (await dbGet(`SELECT COUNT(*) AS n FROM kyc_documents WHERE client_id = ? AND COALESCE(category, 'IDENTITY') <> 'OTHER'`, [clientId])).n;
   res.status(200).json({
     success: true,
     confirmed: true,
@@ -2785,8 +2857,8 @@ app.get(
     const id = parseClientId(req.params.clientId);
     if (!id) throw new HttpError(400, 'Invalid client ID.');
     const row = await getClientForStaff(req.auth, id);
-    const docs = await dbAll(`SELECT id, client_id, doc_type, file_name, mime_type, stored_name, created_at FROM kyc_documents WHERE client_id = ? ORDER BY id`, [id]);
-    res.json({ success: true, clientId: id, ...kycFields(row, docs.length), kyc_documents: docs.map(publicDoc) });
+    const docs = await dbAll(`SELECT id, client_id, doc_type, category, file_name, mime_type, stored_name, created_at FROM kyc_documents WHERE client_id = ? ORDER BY id`, [id]);
+    res.json({ success: true, clientId: id, ...kycFields(row, docs.filter((d) => d.category !== 'OTHER').length), kyc_documents: docs.map(publicDoc) });
   }),
 );
 
