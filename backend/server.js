@@ -458,7 +458,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r11-unassigned', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r12-profile-name', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -1508,12 +1508,15 @@ async function publicClient(row, token) {
   const out = {
     id: row.id,
     full_name: row.full_name,
+    fullName: row.full_name,
+    name: row.full_name,
     email: row.email,
     phone: row.phone,
     balance: row.balance || 0,
     bonus: row.bonus || 0,
     agent_id: row.agent_id,
     created_at: row.created_at,
+    createdAt: row.created_at,
     must_change_password: !!row.must_change_password,
     ...kycFields(row, n),
   };

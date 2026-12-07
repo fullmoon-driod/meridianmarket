@@ -958,6 +958,8 @@ export default function TradingDashboard() {
     setKycFile(file);
   };
   const [currentUser, setCurrentUser] = useState(null);
+  // Profile details as stored on the server (account creation): the source of truth for name / email / phone
+  const [serverProfile, setServerProfile] = useState(null);
   // Financial state. Everything below is a mirror of the server record; it is replaced by every
   // snapshot / pushed event. Equity is derived: balance + total floating PnL.
   const [balanceUSD, setBalanceUSD] = useState(0.0);
@@ -972,6 +974,20 @@ export default function TradingDashboard() {
   const [cashBusy, setCashBusy] = useState(false);
   const [cashError, setCashError] = useState('');
   const [closingId, setClosingId] = useState(null);
+  const profileUser = useMemo(() => {
+    const u = currentUser || {};
+    const sp = serverProfile || {};
+    const pick = (...v) => v.find((x) => typeof x === 'string' && x.trim()) || '';
+    if (!currentUser && !serverProfile) return null;
+    return {
+      ...u,
+      fullName: pick(sp.fullName, u.fullName, u.full_name, u.name),
+      email: pick(sp.email, u.email),
+      phone: pick(sp.phone, u.phone),
+      createdAt: pick(sp.createdAt, u.createdAt, u.created_at),
+      id: sp.id || u.id,
+    };
+  }, [currentUser, serverProfile]);
   const marginUsed = useMemo(() => round2(positionsState.reduce((sum, p) => sum + (Number(p.margin) || 0), 0)), [positionsState]);
   const accountKeyRef = useRef(null);
   const sessionRef = useRef({ token: null, clientId: null });
@@ -1001,6 +1017,16 @@ export default function TradingDashboard() {
     setBalanceUSD(bal);
     setBonusUSD(Number(client.bonus) || 0);
     setMustChangePassword(!!client.must_change_password);
+    setServerProfile((prev) => {
+      const next = {
+        fullName: client.fullName || client.full_name || '',
+        email: client.email || '',
+        phone: client.phone || '',
+        createdAt: client.created_at || '',
+        id: client.id,
+      };
+      return prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+    });
     mirrorSession(bal);
     applyKyc(client);
   };
@@ -1021,6 +1047,7 @@ export default function TradingDashboard() {
     setTxList((prev) => [tx, ...prev.filter((t) => t.id !== tx.id)].sort((a, b) => b.id - a.id).slice(0, 30));
   };
   const sessionEnded = () => {
+    setServerProfile(null);
     try {
       localStorage.removeItem('current_user');
     } catch (e) {
@@ -3104,14 +3131,14 @@ export default function TradingDashboard() {
               <div className="relative flex flex-col sm:flex-row sm:items-center gap-5">
                 <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
                   <span className="text-2xl font-extrabold text-blue-700">
-                    {(currentUser?.fullName || currentUser?.name || 'A').toString().trim().charAt(0).toUpperCase()}
+                    {(profileUser?.fullName || 'A').toString().trim().charAt(0).toUpperCase()}
                   </span>
                 </div>
                 <div className="min-w-0 flex-1">
                   <h2 className="text-2xl font-extrabold text-slate-900 tracking-tight truncate">
-                    {currentUser?.fullName || currentUser?.name || 'Account holder'}
+                    {profileUser?.fullName || 'Account holder'}
                   </h2>
-                  <p className="text-sm text-slate-500 mt-1 break-all">{currentUser?.email || 'No email on file for this session'}</p>
+                  <p className="text-sm text-slate-500 mt-1 break-all">{profileUser?.email || 'No email on file for this session'}</p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0 flex-wrap">
                   <span className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border ${kycBadge}`}>
@@ -3123,7 +3150,7 @@ export default function TradingDashboard() {
                 </div>
               </div>
             </div>
-            {!currentUser && (
+            {!profileUser && (
               <div className="rounded-2xl p-4 flex items-start gap-3 bg-amber-50 border border-amber-200">
                 <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <p className="text-xs text-amber-900/80 leading-relaxed">
@@ -3135,16 +3162,16 @@ export default function TradingDashboard() {
             <div className="td-panel rounded-2xl p-5 sm:p-6">
               <PanelTitle icon={User}>Account details</PanelTitle>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                <ProfileField icon={User} label="Full name" value={currentUser?.fullName || currentUser?.name} />
-                <ProfileField icon={Mail} label="Email address" value={currentUser?.email} />
-                <ProfileField icon={Phone} label="Phone number" value={currentUser?.phone} />
-                <ProfileField icon={Hash} label="Client ID" value={currentUser?.id || currentUser?.clientId || currentUser?._id} />
+                <ProfileField icon={User} label="Full name" value={profileUser?.fullName} />
+                <ProfileField icon={Mail} label="Email address" value={profileUser?.email} />
+                <ProfileField icon={Phone} label="Phone number" value={profileUser?.phone} />
+                <ProfileField icon={Hash} label="Client ID" value={profileUser?.id || profileUser?.clientId || profileUser?._id} />
                 <ProfileField
                   icon={Calendar}
                   label="Registered"
-                  value={currentUser?.createdAt || currentUser?.registeredAt || currentUser?.registrationDate}
+                  value={profileUser?.createdAt || profileUser?.registeredAt || profileUser?.registrationDate}
                 />
-                <ProfileField icon={Globe} label="Country / region" value={currentUser?.country || currentUser?.region} />
+                <ProfileField icon={Globe} label="Country / region" value={profileUser?.country || profileUser?.region} />
               </div>
             </div>
             <div className="td-panel rounded-2xl p-5 sm:p-6">
@@ -3153,9 +3180,9 @@ export default function TradingDashboard() {
                 <ProfileField
                   icon={Hash}
                   label="Account number"
-                  value={currentUser?.accountNumber || currentUser?.tradingAccount || currentUser?.accountId}
+                  value={profileUser?.accountNumber || profileUser?.tradingAccount || profileUser?.accountId}
                 />
-                <ProfileField icon={Star} label="Account type" value={currentUser?.accountType || currentUser?.tier || currentUser?.plan} />
+                <ProfileField icon={Star} label="Account type" value={profileUser?.accountType || profileUser?.tier || profileUser?.plan} />
                 <ProfileField icon={Wallet} label="Balance" value={fmtUSD(balanceUSD)} />
                 <ProfileField icon={Star} label="Bonus" value={fmtUSD(bonusUSD)} />
                 <ProfileField icon={TrendingUp} label="Equity" value={fmtUSD(equityUSD)} />
