@@ -458,7 +458,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r10-docs-history', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r11-unassigned', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -1712,9 +1712,7 @@ app.post(
     const normalizedEmail = String(email).toLowerCase().trim();
     const cleanPassword = String(password).trim();
     const clientIp = clientIpOf(req);
-    const agent =
-      (await dbGet(`SELECT id FROM crm_agents WHERE LOWER(name) LIKE '%daniel%' AND UPPER(COALESCE(role,'')) <> 'ADMIN' ORDER BY id ASC LIMIT 1`)) ||
-      (await dbGet(`SELECT id FROM crm_agents WHERE UPPER(COALESCE(role,'')) <> 'ADMIN' ORDER BY id ASC LIMIT 1`));
+    // New clients start UNASSIGNED; only the admin assigns them to an agent (CRM > client > Assign agent).
     let result;
     try {
       result = await dbRun(`INSERT INTO clients (full_name, email, phone, password, balance, ip_address, agent_id) VALUES (?, ?, ?, ?, 0, ?, ?)`, [
@@ -1723,7 +1721,7 @@ app.post(
         String(phone).trim(),
         await hashPassword(cleanPassword),
         clientIp,
-        agent ? agent.id : null,
+        null,
       ]);
     } catch (e) {
       if (String(e.message).includes('UNIQUE constraint failed')) throw new HttpError(400, 'Email address is already registered.');
