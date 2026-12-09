@@ -339,6 +339,20 @@ async function initDatabase() {
   await addColumn('client_logs', 'action_type', 'TEXT');
   await addColumn('client_logs', 'details', 'TEXT');
   await addColumn('client_logs', 'created_at', 'DATETIME');
+  // Lead pipeline status + agents' call notes
+  await addColumn('clients', 'lead_status', 'TEXT');
+  await dbRun(`
+    CREATE TABLE IF NOT EXISTS client_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL,
+      author_kind TEXT,
+      author_id INTEGER,
+      author_name TEXT,
+      body TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE CASCADE
+    )`);
+  await dbRun(`CREATE INDEX IF NOT EXISTS idx_notes_client ON client_notes (client_id, id)`).catch(() => {});
   // Uploaded verification documents (files live in ./uploads/kyc, metadata lives here)
   await dbRun(`
     CREATE TABLE IF NOT EXISTS kyc_documents (
@@ -458,7 +472,7 @@ dbReady.catch((e) => {
 });
 app.get('/api/health', (req, res) => {
   dbReady.then(
-    () => res.json({ ok: true, build: 'r12-profile-name', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
+    () => res.json({ ok: true, build: 'r13-leads-deposit', db: 'ready', accounts: accountCache.size, openPositions: openPositions.length, uptimeSeconds: Math.round(process.uptime()), startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString() }),
     () => res.status(503).json({ ok: false, db: 'failed', reason: String((dbInitError && dbInitError.message) || 'unknown'), uptimeSeconds: Math.round(process.uptime()) }),
   );
 });
@@ -2192,7 +2206,8 @@ app.get('/api/client/transactions/:clientId', clientAuth(), handleMyTransactions
 const MASK = '********';
 const canSeeContacts = (auth) => !!auth && auth.kind === 'ADMIN';
 const contactOf = (auth, value) => (canSeeContacts(auth) ? value : MASK);
-const CONTACT_KEY = /^(e-?mail|normalizedEmail|phone(_?number)?|ip|ip_?address|clientIp)$/i;
+// Phone numbers are visible to agents (they have to call the client); e-mail and IP stay admin-only.
+const CONTACT_KEY = /^(e-?mail|normalizedEmail|ip|ip_?address|clientIp)$/i;
 const maskContactDetails = (value) => {
   if (Array.isArray(value)) return value.map(maskContactDetails);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, CONTACT_KEY.test(k) ? MASK : maskContactDetails(v)]));
@@ -2203,6 +2218,8 @@ const listAgents = async (auth) => {
   const rows = await dbAll(`SELECT id, name, email, COALESCE(role, 'AGENT') AS role FROM crm_agents ORDER BY id`);
   return rows.map((a) => (String(a.role).toUpperCase() === 'ADMIN' ? { ...a, role: 'ADMIN', email: canSeeContacts(auth) ? a.email : '' } : a));
 };
+const LEAD_STATUSES = ['NEW_LEAD', 'CALL_AGAIN', 'NO_ANSWER', 'POTENTIAL'];
+const LEAD_LABEL = { NEW_LEAD: 'New lead', CALL_AGAIN: 'Call again', NO_ANSWER: 'No answer', POTENTIAL: 'Potential' };
 const agentScopeSql = (auth, alias = 'c') => (auth.kind === 'AGENT' ? { where: `WHERE ${alias}.agent_id = ?`, params: [auth.id] } : { where: '', params: [] });
 
 app.get(
@@ -2213,7 +2230,7 @@ app.get(
     const rows = await dbAll(
       `SELECT c.id, c.full_name, c.email, c.phone, c.balance, c.bonus, c.ip_address, c.created_at, c.agent_id,
               c.kyc_status, c.kyc_updated_at, c.kyc_note, c.kyc_reviewed_by, c.kyc_reviewed_at,
-              c.kyc_full_name, c.kyc_doc_type, c.kyc_id_number, c.kyc_submitted_at, c.must_change_password,
+              c.kyc_full_name, c.kyc_doc_type, c.kyc_id_number, c.kyc_submitted_at, c.must_change_password, c.lead_status,
               COALESCE(a.name, 'Unassigned') AS agent_name,
               (SELECT COUNT(*) FROM password_resets r WHERE r.client_id = c.id AND r.status = 'PENDING') AS reset_requests
        FROM clients c LEFT JOIN crm_agents a ON c.agent_id = a.id ${scope.where} ORDER BY c.id DESC`,
@@ -2236,9 +2253,10 @@ app.get(
         id: c.id,
         full_name: c.full_name,
         email: contactOf(req.auth, c.email),
-        phone: contactOf(req.auth, c.phone),
+        phone: c.phone,
         ip_address: contactOf(req.auth, c.ip_address),
         contact_masked: !canSeeContacts(req.auth),
+        lead_status: LEAD_STATUSES.includes(c.lead_status) ? c.lead_status : 'NEW_LEAD',
         created_at: c.created_at,
         agent_id: c.agent_id,
         agent_name: c.agent_name,
@@ -2902,6 +2920,67 @@ app.get(
         return { ...r, details: canSeeContacts(req.auth) ? details : maskContactDetails(details) };
       }),
     });
+  }),
+);
+
+// ---- Lead status and call notes (admin and the client's own agent) ---------------------------------
+app.post(
+  '/api/crm/client/:clientId/lead-status',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const id = parseClientId(req.params.clientId);
+    if (!id) throw new HttpError(400, 'Invalid client ID.');
+    const row = await getClientForStaff(req.auth, id);
+    const status = String((req.body || {}).status || '').toUpperCase().replace(/[\s-]+/g, '_');
+    if (!LEAD_STATUSES.includes(status)) throw new HttpError(400, 'Unknown lead status.');
+    const before = LEAD_STATUSES.includes(row.lead_status) ? row.lead_status : 'NEW_LEAD';
+    await dbRun(`UPDATE clients SET lead_status = ? WHERE id = ?`, [status, id]);
+    if (before !== status) logClientActivity(id, 'LEAD_STATUS_CHANGED', { from: LEAD_LABEL[before], to: LEAD_LABEL[status], by: req.auth.name });
+    notifyStaffRefresh('LEAD_STATUS', id);
+    res.json({ success: true, lead_status: status });
+  }),
+);
+const publicNote = (n) => ({ id: n.id, client_id: n.client_id, author: n.author_name || 'Staff', author_kind: n.author_kind, author_id: n.author_id, body: n.body, created_at: n.created_at });
+app.get(
+  '/api/crm/client/:clientId/notes',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const id = parseClientId(req.params.clientId);
+    if (!id) throw new HttpError(400, 'Invalid client ID.');
+    await getClientForStaff(req.auth, id);
+    const rows = await dbAll(`SELECT * FROM client_notes WHERE client_id = ? ORDER BY id DESC LIMIT 200`, [id]);
+    res.json({ success: true, notes: rows.map(publicNote) });
+  }),
+);
+app.post(
+  '/api/crm/client/:clientId/notes',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const id = parseClientId(req.params.clientId);
+    if (!id) throw new HttpError(400, 'Invalid client ID.');
+    await getClientForStaff(req.auth, id);
+    const body = String((req.body || {}).body || '').replace(/\r\n/g, '\n').trim().slice(0, 1000);
+    if (!body) throw new HttpError(400, 'Please write a note first.');
+    const r = await dbRun(`INSERT INTO client_notes (client_id, author_kind, author_id, author_name, body) VALUES (?, ?, ?, ?, ?)`, [id, req.auth.kind, req.auth.id, req.auth.name || 'Staff', body]);
+    logClientActivity(id, 'NOTE_ADDED', { by: req.auth.name });
+    notifyStaffRefresh('NOTE_ADDED', id);
+    res.json({ success: true, note: publicNote(await dbGet(`SELECT * FROM client_notes WHERE id = ?`, [r.lastID])) });
+  }),
+);
+app.delete(
+  '/api/crm/client/:clientId/notes/:noteId',
+  staffAuth(),
+  wrap(async (req, res) => {
+    const id = parseClientId(req.params.clientId);
+    if (!id) throw new HttpError(400, 'Invalid client ID.');
+    await getClientForStaff(req.auth, id);
+    const n = await dbGet(`SELECT * FROM client_notes WHERE id = ? AND client_id = ?`, [parseInt(req.params.noteId, 10) || 0, id]);
+    if (!n) throw new HttpError(404, 'Note not found.');
+    const mine = n.author_kind === req.auth.kind && n.author_id === req.auth.id;
+    if (!mine && req.auth.kind !== 'ADMIN') throw new HttpError(403, 'You can only delete your own notes.');
+    await dbRun(`DELETE FROM client_notes WHERE id = ?`, [n.id]);
+    notifyStaffRefresh('NOTE_DELETED', id);
+    res.json({ success: true });
   }),
 );
 

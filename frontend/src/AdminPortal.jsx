@@ -189,6 +189,30 @@ const prettyStage = (s) => {
   const t = String(s || '').replace(/_/g, ' ').toLowerCase();
   return t.charAt(0).toUpperCase() + t.slice(1);
 };
+const LEAD_OPTIONS = [
+  ['NEW_LEAD', 'New lead'],
+  ['CALL_AGAIN', 'Call again'],
+  ['NO_ANSWER', 'No answer'],
+  ['POTENTIAL', 'Potential']
+];
+const LEAD_TONE = { NEW_LEAD: 'mx-b-accent', CALL_AGAIN: 'mx-b-warn', NO_ANSWER: 'mx-b-bad', POTENTIAL: 'mx-b-ok' };
+const LeadStatusSelect = ({ value, onChange, name, compact }) => {
+  const v = LEAD_OPTIONS.some(([k]) => k === value) ? value : 'NEW_LEAD';
+  return (
+    <select
+      value={v}
+      onChange={(e) => onChange(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      aria-label={`Lead status${name ? ` for ${name}` : ''}`}
+      className={`mx-badge ${LEAD_TONE[v]} cursor-pointer pr-6 appearance-auto ${compact ? '!py-0.5' : ''}`}
+      style={{ maxWidth: 140 }}
+    >
+      {LEAD_OPTIONS.map(([k, l]) => (
+        <option key={k} value={k}>{l}</option>
+      ))}
+    </select>
+  );
+};
 const initials = (name) =>
   String(name || '?')
     .trim()
@@ -369,6 +393,8 @@ const describeLog = (l) => {
     case 'KYC_SUBMITTED': return { kind: 'kyc', title: 'Submitted KYC documents' };
     case 'KYC_APPROVED': return { kind: 'kyc', title: `KYC approved${by}` };
     case 'KYC_REJECTED': return { kind: 'kyc', title: `KYC rejected${by}${d.note ? `: ${d.note}` : ''}` };
+    case 'LEAD_STATUS_CHANGED': return { kind: 'account', title: `Lead status: ${d.from || '—'} → ${d.to || '—'}${by}` };
+    case 'NOTE_ADDED': return { kind: 'account', title: `Call note added${by}` };
     case 'AGENT_ASSIGNED': return { kind: 'account', title: `Assigned to ${d.assignedAgent || 'an agent'}${by}` };
     case 'AGENT_UNASSIGNED': return { kind: 'account', title: `Taken off their agent${by}` };
     case 'PASSWORD_RESET_REQUESTED': return { kind: 'account', title: 'Asked for a password reset' };
@@ -1115,6 +1141,19 @@ export default function AdminPortal() {
   const [savingView, setSavingView] = useState(false);
   const [lastSyncAt, setLastSyncAt] = useState(0);
   const [timeline, setTimeline] = useState({ id: null, rows: [], loaded: false });
+  const [notes, setNotes] = useState({ id: null, rows: [], loaded: false });
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteBusy, setNoteBusy] = useState(false);
+  const loadNotes = useCallback(async (dbId) => {
+    try {
+      const res = await apiFetch(`/api/crm/client/${dbId}/notes`);
+      if (!res.ok) return;
+      const d = await readJson(res);
+      if (Array.isArray(d.notes)) setNotes({ id: dbId, rows: d.notes, loaded: true });
+    } catch {
+      /* retried on the next refresh */
+    }
+  }, []);
   const [navOpen, setNavOpen] = useState(false);
 
   // The server is the single source of truth for client data. Nothing about clients (balances, KYC,
@@ -1270,7 +1309,7 @@ export default function AdminPortal() {
           kycUnsynced: false,
           kycDocs: normalizeDocs(c).filter((d) => d.category !== 'OTHER'),
           otherDocs: normalizeDocs(c).filter((d) => d.category === 'OTHER'),
-          stage: c.stage || 'NEW_LEAD',
+          stage: c.lead_status || c.stage || 'NEW_LEAD',
           balanceUSD: parseFloat(c.balance ?? c.balanceUSD) || 0,
           bonusUSD: parseFloat(c.bonus ?? c.bonusUSD) || 0,
           equityUSD: parseFloat(c.equity ?? c.balance ?? c.balanceUSD) || 0,
@@ -1777,6 +1816,14 @@ export default function AdminPortal() {
       clearInterval(t);
     };
   }, [profileDbId]);
+  useEffect(() => {
+    if (!profileDbId) return undefined;
+    setNotes({ id: profileDbId, rows: [], loaded: false });
+    setNoteDraft('');
+    loadNotes(profileDbId);
+    const t = setInterval(() => loadNotes(profileDbId), 15000);
+    return () => clearInterval(t);
+  }, [profileDbId, loadNotes]);
 
   // -------------------------------------------------------------
   // KYC REVIEW  (Admins and Agents; agents limited to their own clients)
@@ -2225,6 +2272,57 @@ export default function AdminPortal() {
   // -------------------------------------------------------------
   // HANDLERS WITH BACKEND SYNC (unchanged business logic)
   // -------------------------------------------------------------
+  const handleLeadStatus = async (clientId, status) => {
+    const target = clients.find((c) => c.id === clientId);
+    if (!target) return;
+    const previous = target.stage;
+    setClients((prev) => prev.map((c) => (c.id === clientId ? { ...c, stage: status } : c)));
+    try {
+      const res = await apiFetch(`/api/crm/client/${target.dbId}/lead-status`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ status }) });
+      const data = await readJson(res);
+      if (!res.ok) {
+        setClients((prev) => prev.map((c) => (c.id === clientId ? { ...c, stage: previous } : c)));
+        if (res.status !== 401) toast(`Could not save the lead status: ${data.error || `server returned ${res.status}`}.`, 'bad');
+      }
+    } catch {
+      setClients((prev) => prev.map((c) => (c.id === clientId ? { ...c, stage: previous } : c)));
+      toast('Could not save the lead status: the server could not be reached.', 'bad');
+    }
+  };
+  const handleAddNote = async (e) => {
+    e.preventDefault();
+    const text = noteDraft.trim();
+    if (!text || noteBusy || !profileClient) return;
+    setNoteBusy(true);
+    try {
+      const res = await apiFetch(`/api/crm/client/${profileClient.dbId}/notes`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ body: text }) });
+      const data = await readJson(res);
+      if (!res.ok) {
+        if (res.status !== 401) toast(`Could not save the note: ${data.error || `server returned ${res.status}`}.`, 'bad');
+      } else {
+        setNoteDraft('');
+        toast('Note saved.');
+        await loadNotes(profileClient.dbId);
+      }
+    } catch {
+      toast('Could not save the note: the server could not be reached.', 'bad');
+    } finally {
+      setNoteBusy(false);
+    }
+  };
+  const handleDeleteNote = async (noteId) => {
+    if (!profileClient) return;
+    try {
+      const res = await apiFetch(`/api/crm/client/${profileClient.dbId}/notes/${noteId}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await readJson(res);
+        if (res.status !== 401) toast(data.error || 'Could not delete the note.', 'bad');
+      }
+    } catch {
+      toast('Could not delete the note.', 'bad');
+    }
+    loadNotes(profileClient.dbId);
+  };
   const handleAssignAgent = async (clientId, selectedAgentValue) => {
     if (currentUser.role !== 'ADMIN') {
       toast('Security Exception: Agents are unauthorized to assign accounts.', 'bad');
@@ -3169,7 +3267,7 @@ export default function AdminPortal() {
           {/* CLIENTS TAB */}
           {activeCrmTab === 'clients' && (
             <div className="space-y-4 mx-in-up">
-              <PageHeader title="Clients" subtitle={`Displaying ${visibleClients.length} real accounts${isAdmin ? '' : ' · e-mail, phone and IP are visible to administrators only'}`} />
+              <PageHeader title="Clients" subtitle={`Displaying ${visibleClients.length} real accounts${isAdmin ? '' : ' · e-mail and IP are visible to administrators only'}`} />
               <div className="mx-card p-4 flex flex-col lg:flex-row lg:items-center gap-3">
                 <div className="relative lg:w-80">
                   <Search className="w-4 h-4 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -3348,7 +3446,7 @@ export default function AdminPortal() {
                               </div>
                             </td>
                             <td className="mx-td">
-                              <span className="mx-badge mx-b-accent">{prettyStage(client.stage)}</span>
+                              <LeadStatusSelect value={client.stage} name={client.name} compact onChange={(v) => handleLeadStatus(client.id, v)} />
                             </td>
                             <td className="mx-td">
                               <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
@@ -4233,7 +4331,7 @@ export default function AdminPortal() {
                   <div className="text-lg font-semibold text-[var(--ink)] truncate">{profileClient.name}</div>
                   <div className="flex flex-wrap items-center gap-2 mt-1">
                     <span className="mx-num text-xs text-[var(--muted)]">{profileClient.id}</span>
-                    <span className="mx-badge mx-b-accent">{prettyStage(profileClient.stage)}</span>
+                    <LeadStatusSelect value={profileClient.stage} name={profileClient.name} onChange={(v) => handleLeadStatus(profileClient.id, v)} />
                     <KycBadge status={profileClient.kycStatus} />
                   </div>
                 </div>
@@ -4273,7 +4371,7 @@ export default function AdminPortal() {
                 )}
               </div>
               <div className="flex gap-1 mt-4 -mb-5" role="tablist">
-                {[['overview', 'Overview'], ['timeline', 'Timeline'], ['kyc', 'KYC'], ['whatsapp', 'WhatsApp'], ['calls', 'Calls']].map(([k, l]) => (
+                {[['overview', 'Overview'], ['timeline', 'Timeline'], ['notes', 'Notes'], ['kyc', 'KYC'], ['whatsapp', 'WhatsApp'], ['calls', 'Calls']].map(([k, l]) => (
                   <button
                     key={k}
                     type="button"
@@ -4445,6 +4543,55 @@ export default function AdminPortal() {
                       </ol>
                     );
                   })()}
+                </div>
+              )}
+
+              {profileTab === 'notes' && (
+                <div className="p-5 space-y-4">
+                  <form onSubmit={handleAddNote} className="space-y-2">
+                    <label className="mx-eyebrow" htmlFor="call-note">Call notes</label>
+                    <textarea
+                      id="call-note"
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      maxLength={1000}
+                      rows={4}
+                      placeholder="Short summary of your phone conversation, e.g. “Interested in gold, call back Thursday after 5pm.”"
+                      className="mx-field w-full resize-y"
+                    />
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-[var(--muted)]">{noteDraft.length}/1000</span>
+                      <button type="submit" className="mx-btn mx-btn-primary mx-btn-sm" disabled={!noteDraft.trim() || noteBusy}>
+                        {noteBusy ? 'Saving…' : 'Save note'}
+                      </button>
+                    </div>
+                  </form>
+                  {notes.id !== profileClient.dbId || (!notes.loaded && notes.rows.length === 0) ? (
+                    <EmptyState icon={Clock} title="Loading notes…" />
+                  ) : notes.rows.length === 0 ? (
+                    <div className="text-xs text-[var(--muted)] rounded-xl border border-dashed border-[var(--line-strong)] p-4 text-center">No notes yet. Write one after your next call.</div>
+                  ) : (
+                    <ul className="space-y-2.5">
+                      {notes.rows.map((n) => {
+                        const mine = isAdmin || (n.author === currentUser.name);
+                        return (
+                          <li key={n.id} className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5">
+                            <div className="flex items-center gap-2 text-[11px] text-[var(--muted)]">
+                              <span className="font-semibold text-[var(--ink)]">{n.author}</span>
+                              <span>·</span>
+                              <span>{fmtDateTime(String(n.created_at || '').includes('T') ? n.created_at : String(n.created_at || '').replace(' ', 'T') + 'Z')}</span>
+                              {mine && (
+                                <button type="button" className="ml-auto mx-icon-btn bad" title="Delete note" aria-label="Delete note" onClick={() => handleDeleteNote(n.id)}>
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-sm text-[var(--ink)] mt-1.5 whitespace-pre-wrap break-words">{n.body}</p>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
               )}
 

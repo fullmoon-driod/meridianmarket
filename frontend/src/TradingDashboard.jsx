@@ -176,11 +176,11 @@ const MULTI_ASSET_REGISTRY = {
 const REGIONAL_CRYPTO_CONFIG = {
   Philippines: {
     country: 'Philippines',
-    platform: 'Coins.ph',
+    platform: 'GCash / GCrypto',
     currency: 'USDT (TRC-20)',
     walletAddress: '', // loaded from the server (GET /api/deposit-addresses)
     network: 'Tron Network (TRC20)',
-    instructions: 'Send USDT via Coins.ph app to the deposit address below.',
+    instructions: 'Send USDT from your GCash / GCrypto wallet to the deposit address below.',
   },
   Malaysia: {
     country: 'Malaysia',
@@ -411,45 +411,6 @@ function QrSvg({ value, size = 168 }) {
   );
 }
 const DEPOSIT_METHOD_WALLET = { 'USDT (TRC-20)': 'usdt-trc20', 'USDT (ERC-20)': 'usdt-erc20', 'Ethereum (ETH)': 'eth-erc20', 'Bitcoin (BTC)': 'btc' };
-function CashRequests({ items }) {
-  if (!items || items.length === 0) return null;
-  const meta = {
-    PENDING: { label: 'Pending review', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
-    APPROVED: { label: 'Approved', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-    REJECTED: { label: 'Rejected', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
-  };
-  return (
-    <div className="td-panel rounded-3xl p-5 sm:p-6 max-w-2xl mx-auto">
-      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2 pb-3 mb-1 border-b border-slate-200">
-        <Clock className="w-4 h-4 text-blue-600" />
-        <span>Your recent requests</span>
-      </h3>
-      <ul className="divide-y divide-slate-100">
-        {items.slice(0, 8).map((t) => {
-          const m = meta[t.status] || meta.PENDING;
-          const dep = t.type === 'DEPOSIT';
-          return (
-            <li key={t.id} className="py-3 flex items-center gap-3">
-              <span className={`p-2 rounded-xl border ${dep ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-blue-50 border-blue-200 text-blue-700'}`}>
-                {dep ? <Wallet className="w-4 h-4" /> : <ArrowUpRight className="w-4 h-4" />}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-sm font-bold text-slate-900">
-                  {dep ? 'Deposit' : 'Withdrawal'} <span className="td-num">{fmtUSD(t.amount)}</span>
-                </div>
-                <div className="text-[11px] text-slate-500 truncate">
-                  {t.method || '—'} · {t.createdAt ? new Date(t.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}
-                  {t.status === 'REJECTED' && t.note ? ` · ${t.note}` : ''}
-                </div>
-              </div>
-              <span className={`text-[11px] font-bold px-2.5 py-1 rounded-full border whitespace-nowrap ${m.cls}`}>{m.label}</span>
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
-}
 function TerminalStyles() {
   return (
     <style>{`
@@ -1197,7 +1158,7 @@ export default function TradingDashboard() {
   const [editPos, setEditPos] = useState(null); // { id, symbol, type, sl, tp }
   const [editBusy, setEditBusy] = useState(false);
   const [editError, setEditError] = useState('');
-  // Deposit page steps: 1 method, 2 address, 3 amount, 4 submitted
+  // Deposit page steps: 1 method, 2 amount, 3 address (only the chosen method's address), 4 submitted
   const [depStep, setDepStep] = useState(1);
   // Header height, so the mobile account bar can stick right under it
   const headerRef = useRef(null);
@@ -1265,7 +1226,7 @@ export default function TradingDashboard() {
   const [selectedDepositMethod, setSelectedDepositMethod] = useState('USDT (TRC-20)');
   const [depositAmountUsdt, setDepositAmountUsdt] = useState('');
   const [copied, setCopied] = useState(false);
-  const [copiedWalletId, setCopiedWalletId] = useState(null);
+  const [, setCopiedWalletId] = useState(null);
   // Withdrawal Modal State
   const [isWithdrawOpen, setIsWithdrawOpen] = useState(false);
   const [withdrawForm, setWithdrawForm] = useState({
@@ -2611,7 +2572,7 @@ export default function TradingDashboard() {
               </div>
               {/* Step indicator */}
               <ol className="flex items-center gap-2 text-[11px] font-bold" aria-label="Deposit steps">
-                {['Method', 'Address', 'Amount', 'Done'].map((label, i) => {
+                {['Method', 'Amount', 'Address', 'Done'].map((label, i) => {
                   const n = i + 1;
                   const state = depStep === n ? 'now' : depStep > n ? 'past' : 'next';
                   return (
@@ -2665,10 +2626,56 @@ export default function TradingDashboard() {
                 </div>
               )}
               {depStep === 2 && (
-                <div className="space-y-5">
-                  <div className="td-inset p-4 rounded-2xl flex justify-between items-center gap-2 text-sm font-bold text-slate-900">
-                    <span>{selectedDepositMethod}</span>
-                    <span className="text-blue-700 td-num text-xs">{depNetwork}</span>
+                <div className="space-y-4">
+                  <div className="td-inset p-3 rounded-xl flex justify-between items-center gap-2 text-xs td-num">
+                    <span className="text-slate-500">Paying with</span>
+                    <span className="font-bold text-slate-900">{selectedDepositMethod}</span>
+                  </div>
+                  <div>
+                    <label className={LABEL}>Deposit Amount (USD)</label>
+                    <input
+                      type="number"
+                      placeholder="e.g. 500"
+                      min="1"
+                      step="any"
+                      value={depositAmountUsdt}
+                      onChange={(e) => setDepositAmountUsdt(e.target.value)}
+                      className={`${FIELD} td-num py-3.5`}
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    {['100', '250', '500', '1000', '5000'].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() => setDepositAmountUsdt(amt)}
+                        className="flex-1 py-2 rounded-lg bg-white border border-slate-200 text-[11px] font-bold td-num text-slate-600 hover:text-blue-700 hover:border-blue-300 transition"
+                      >
+                        ${amt}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <button type="button" onClick={() => setDepStep(1)} className={`${BTN_GHOST} py-3.5 text-sm`}>
+                      Back
+                    </button>
+                    <button type="button" onClick={() => setDepStep(3)} disabled={!(parseFloat(depositAmountUsdt) > 0)} className={`${BTN_PRIMARY} py-3.5 text-sm disabled:opacity-60 disabled:cursor-not-allowed`}>
+                      Continue
+                    </button>
+                  </div>
+                </div>
+              )}
+              {depStep === 3 && parseFloat(depositAmountUsdt) > 0 && (
+                <form onSubmit={handleDepositSubmit} className="space-y-5">
+                  <div className="td-inset p-4 rounded-2xl space-y-2 text-sm font-bold text-slate-900">
+                    <div className="flex justify-between items-center gap-2">
+                      <span>{selectedDepositMethod}</span>
+                      <span className="text-blue-700 td-num text-xs">{depNetwork}</span>
+                    </div>
+                    <div className="flex justify-between items-center gap-2 text-xs td-num font-semibold">
+                      <span className="text-slate-500">Amount to send</span>
+                      <span className="text-emerald-700">{fmtUSD(parseFloat(depositAmountUsdt) || 0)}</span>
+                    </div>
                   </div>
                   <div className="flex flex-col sm:flex-row items-center gap-5">
                     <QrSvg value={depAddress} />
@@ -2677,6 +2684,7 @@ export default function TradingDashboard() {
                       <div className="td-inset rounded-xl p-3.5 flex items-center justify-between gap-2 td-num text-xs">
                         <span className="text-blue-700 font-bold break-all">{depAddress || 'Loading address…'}</span>
                         <button
+                          type="button"
                           onClick={() => handleCopyAddress(depAddress)}
                           className="px-3 py-1.5 bg-white hover:bg-blue-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1.5 shrink-0"
                         >
@@ -2699,61 +2707,18 @@ export default function TradingDashboard() {
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>Send only {depCurrency} on the {depNetwork} network to this address. Funds sent on another network or in another coin may be lost for good.</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <button type="button" onClick={() => setDepStep(1)} className={`${BTN_GHOST} py-3.5 text-sm`}>
-                      Back
-                    </button>
-                    <button type="button" onClick={() => setDepStep(3)} disabled={!depAddress} className={`${BTN_PRIMARY} py-3.5 text-sm disabled:opacity-60`}>
-                      I have sent it, continue
-                    </button>
-                  </div>
-                </div>
-              )}
-              {depStep === 3 && (
-                <div className="space-y-2">
-                  <div className="td-inset p-3 rounded-xl flex justify-between items-center gap-2 text-xs td-num">
-                    <span className="text-slate-500">Paying with</span>
-                    <span className="font-bold text-slate-900">{selectedDepositMethod}</span>
-                  </div>
-              <form onSubmit={handleDepositSubmit} className="space-y-4 pt-2">
-                <div>
-                  <label className={LABEL}>Deposit Amount (USD)</label>
-                  <input
-                    type="number"
-                    required
-                    placeholder="e.g. 500"
-                    min="1"
-                    step="any"
-                    value={depositAmountUsdt}
-                    onChange={(e) => setDepositAmountUsdt(e.target.value)}
-                    className={`${FIELD} td-num py-3.5`}
-                  />
-                </div>
-                <div className="flex gap-2">
-                  {['100', '250', '500', '1000', '5000'].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setDepositAmountUsdt(amt)}
-                      className="flex-1 py-2 rounded-lg bg-white border border-slate-200 text-[11px] font-bold td-num text-slate-600 hover:text-blue-700 hover:border-blue-300 transition"
-                    >
-                      ${amt}
-                    </button>
-                  ))}
-                </div>
-                {cashError && !isDepositOpen && (
-                  <div role="alert" className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2.5">
-                    {cashError}
-                  </div>
-                )}
-                <button type="submit" disabled={cashBusy} className={`${BTN_PRIMARY} w-full py-4 text-sm mt-2 disabled:opacity-60 disabled:cursor-not-allowed`}>
-                  {cashBusy ? 'Submitting…' : 'Submit Deposit Request'}
-                </button>
-                <button type="button" onClick={() => setDepStep(2)} className="w-full text-xs font-bold text-slate-500 hover:text-blue-700 py-1">
-                  ← Back to address
-                </button>
-              </form>
-                </div>
+                  {cashError && !isDepositOpen && (
+                    <div role="alert" className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2.5">
+                      {cashError}
+                    </div>
+                  )}
+                  <button type="submit" disabled={cashBusy || !depAddress} className={`${BTN_PRIMARY} w-full py-4 text-sm disabled:opacity-60 disabled:cursor-not-allowed`}>
+                    {cashBusy ? 'Submitting…' : 'I have sent it, submit deposit request'}
+                  </button>
+                  <button type="button" onClick={() => setDepStep(2)} className="w-full text-xs font-bold text-slate-500 hover:text-blue-700 py-1">
+                    ← Back to amount
+                  </button>
+                </form>
               )}
               {depStep === 4 && (
                 <div className="text-center space-y-4 py-2">
@@ -2772,38 +2737,6 @@ export default function TradingDashboard() {
                   </button>
                 </div>
               )}
-            </div>
-            <CashRequests items={txList} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-2xl mx-auto">
-              {CRYPTO_WALLETS.map((wallet) => (
-                <div
-                  key={wallet.id}
-                  className={`bg-white border ${wallet.borderColor} bg-gradient-to-br ${wallet.color} rounded-2xl p-4 shadow-sm flex flex-col justify-between relative overflow-hidden`}
-                >
-                  <div className="flex justify-between items-start mb-3">
-                    <div>
-                      <span className="text-[11px] uppercase tracking-widest text-slate-500 font-bold block">Method / Network</span>
-                      <h4 className="td-num text-lg font-extrabold text-slate-900 flex items-center gap-2 flex-wrap">
-                        <span>{wallet.currency}</span>
-                        <span className="text-xs text-blue-700 font-medium">[{wallet.network}]</span>
-                      </h4>
-                    </div>
-                    <div className="p-2 bg-white border border-slate-200 rounded-xl text-slate-600">
-                      <QrCode className="w-5 h-5" />
-                    </div>
-                  </div>
-                  <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex items-center justify-between td-num text-[11px]">
-                    <span className="text-slate-800 font-semibold truncate mr-2">{depositAddrs.wallets[wallet.id] || 'Loading address…'}</span>
-                    <button
-                      onClick={() => handleCopyAddress(depositAddrs.wallets[wallet.id], wallet.id)}
-                      className="px-2.5 py-1 bg-slate-50 hover:bg-blue-50 text-slate-700 border border-slate-200 rounded text-[11px] font-bold transition flex items-center gap-1 shrink-0"
-                    >
-                      {copiedWalletId === wallet.id ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                      <span>{copiedWalletId === wallet.id ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
             </div>
           </div>
         )}
